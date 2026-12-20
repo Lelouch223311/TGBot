@@ -1,9 +1,17 @@
 name = "tg-moderation-bot"
 main = "index.js"
 compatibility_date = "2026-12-20"
+# ...
+[observability.logs]
+enabled = true
+invocation_logs = true
+persist = true
+# ...
+
 
 # Токен бота лучше хранить как секрет Cloudflare:
 #   wrangler secret put BOT_TOKEN
 # (или раскомментируйте строку ниже только для локального теста — не комитьте токен в git!)
 # [vars]
 # BOT_TOKEN = "ВАШ_ТОКЕН_БОТА"
+
