@@ -32,7 +32,7 @@ const WEBHOOK_PATH = '/telegram-webhook';
 // Уровни: 8 — мут/варн, 9 — кик, 10 — бан.
 // Как узнать ID: @userinfobot или @getmyid_bot
 const ADMIN_LEVELS = {
-  '5470857541': 10, //! Это мой ТГ-ид
+  '5470857541': 10, //! Это мой ТГ-ид 5470857541
 };
 
 // ============================================
@@ -209,7 +209,7 @@ function extractReason(lines) {
 //   причина (вторая строка)
 async function handleBan(message, senderId, chatId, env) {
   if (!(await isAdmin(senderId, chatId, 10, env))) {
-    return sendMessage(chatId, '❌ Недостаточно прав. Команда /бан доступна с 10 уровня админки.');
+    return sendMessage(chatId, `❌ Недостаточно прав. Команда /бан доступна с 10 уровня админки.\nВаш ID: ${senderId || 'неизвестен'}`);
   }
 
   const parsed = parseCommand(message.text);
@@ -251,7 +251,7 @@ async function handleBan(message, senderId, chatId, env) {
 //   причина (вторая строка)
 async function handleKick(message, senderId, chatId, env) {
   if (!(await isAdmin(senderId, chatId, 9, env))) {
-    return sendMessage(chatId, '❌ Недостаточно прав. Команда /кик доступна с 9 уровня админки.');
+    return sendMessage(chatId, `❌ Недостаточно прав. Команда /кик доступна с 9 уровня админки.\nВаш ID: ${senderId || 'неизвестен'}`);
   }
 
   const parsed = parseCommand(message.text);
@@ -284,7 +284,7 @@ async function handleKick(message, senderId, chatId, env) {
 //   причина (вторая строка)
 async function handleMute(message, senderId, chatId, env) {
   if (!(await isAdmin(senderId, chatId, 8, env))) {
-    return sendMessage(chatId, '❌ Недостаточно прав. Команда /мут доступна с 8 уровня админки.');
+    return sendMessage(chatId, `❌ Недостаточно прав. Команда /мут доступна с 8 уровня админки.\nВаш ID: ${senderId || 'неизвестен'}`);
   }
 
   const parsed = parseCommand(message.text);
@@ -339,7 +339,7 @@ async function handleMute(message, senderId, chatId, env) {
 //   3 варна  = мут на 5 дней
 async function handleWarn(message, senderId, chatId, env) {
   if (!(await isAdmin(senderId, chatId, 8, env))) {
-    return sendMessage(chatId, '❌ Недостаточно прав. Команда /варн доступна с 8 уровня админки.');
+    return sendMessage(chatId, `❌ Недостаточно прав. Команда /варн доступна с 8 уровня админки.\nВаш ID: ${senderId || 'неизвестен'}`);
   }
 
   const parsed = parseCommand(message.text);
@@ -397,7 +397,7 @@ async function handleWarn(message, senderId, chatId, env) {
 //   причина (вторая строка, опционально)
 async function handleUnban(message, senderId, chatId, env) {
   if (!(await isAdmin(senderId, chatId, 10, env))) {
-    return sendMessage(chatId, '❌ Недостаточно прав. Команда /разбан доступна с 10 уровня админки.');
+    return sendMessage(chatId, `❌ Недостаточно прав. Команда /разбан доступна с 10 уровня админки.\nВаш ID: ${senderId || 'неизвестен'}`);
   }
 
   const parsed = parseCommand(message.text);
@@ -430,7 +430,7 @@ async function handleUnban(message, senderId, chatId, env) {
 //   причина (вторая строка, опционально)
 async function handleUnmute(message, senderId, chatId, env) {
   if (!(await isAdmin(senderId, chatId, 8, env))) {
-    return sendMessage(chatId, '❌ Недостаточно прав. Команда /размут доступна с 8 уровня админки.');
+    return sendMessage(chatId, `❌ Недостаточно прав. Команда /размут доступна с 8 уровня админки.\nВаш ID: ${senderId || 'неизвестен'}`);
   }
 
   const parsed = parseCommand(message.text);
@@ -474,7 +474,7 @@ async function handleUnmute(message, senderId, chatId, env) {
 //   причина (вторая строка, опционально)
 async function handleUnwarn(message, senderId, chatId, env) {
   if (!(await isAdmin(senderId, chatId, 8, env))) {
-    return sendMessage(chatId, '❌ Недостаточно прав. Команда /снятьварн доступна с 8 уровня админки.');
+    return sendMessage(chatId, `❌ Недостаточно прав. Команда /снятьварн доступна с 8 уровня админки.\nВаш ID: ${senderId || 'неизвестен'}`);
   }
 
   const parsed = parseCommand(message.text);
@@ -504,7 +504,7 @@ async function handleUnwarn(message, senderId, chatId, env) {
 async function handleGrantAdmin(message, senderId, chatId, env) {
   // Только жёстко заданные админы из кода могут выдавать права
   if (!isGlobalAdmin(senderId)) {
-    return sendMessage(chatId, '❌ Только администраторы из кода (ADMIN_LEVELS) могут выдавать права.');
+    return sendMessage(chatId, `❌ Только администраторы из кода (ADMIN_LEVELS) могут выдавать права.\nВаш ID: ${senderId || 'неизвестен'}\nADMIN_LEVELS: ${JSON.stringify(ADMIN_LEVELS)}`);
   }
 
   const parsed = parseCommand(message.text);
@@ -533,7 +533,7 @@ async function handleGrantAdmin(message, senderId, chatId, env) {
 //   забратьадмин @id
 async function handleRevokeAdmin(message, senderId, chatId, env) {
   if (!isGlobalAdmin(senderId)) {
-    return sendMessage(chatId, '❌ Только администраторы из кода (ADMIN_LEVELS) могут забирать права.');
+    return sendMessage(chatId, `❌ Только администраторы из кода (ADMIN_LEVELS) могут забирать права.\nВаш ID: ${senderId || 'неизвестен'}\nADMIN_LEVELS: ${JSON.stringify(ADMIN_LEVELS)}`);
   }
 
   const parsed = parseCommand(message.text);
