@@ -55,24 +55,24 @@ const chatWarns = new Map();
 // Ключ в KV: "chatId:userId", значение: строка с уровнем (1-10)
 // Хранится в tempAdminsKV — не пропадает после деплоя.
 async function getChatAdminLevel(env, chatId, userId) {
-  if (!env || !env.TEMP_ADMINS_KV) return undefined;
+  if (!env || !env.tempAdminsKV) return undefined;
   const key = `${chatId}:${userId}`;
-  const value = await env.TEMP_ADMINS_KV.get(key);
+  const value = await env.tempAdminsKV.get(key);
   if (value === null) return undefined;
   return parseInt(value, 10);
 }
 
 async function setChatAdminLevel(env, chatId, userId, level) {
-  if (!env || !env.TEMP_ADMINS_KV) return false;
+  if (!env || !env.tempAdminsKV) return false;
   const key = `${chatId}:${userId}`;
-  await env.TEMP_ADMINS_KV.put(key, String(level));
+  await env.tempAdminsKV.put(key, String(level));
   return true;
 }
 
 async function deleteChatAdmin(env, chatId, userId) {
-  if (!env || !env.TEMP_ADMINS_KV) return false;
+  if (!env || !env.tempAdminsKV) return false;
   const key = `${chatId}:${userId}`;
-  await env.TEMP_ADMINS_KV.delete(key);
+  await env.tempAdminsKV.delete(key);
   return true;
 }
 
