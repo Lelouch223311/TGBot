@@ -1,61 +1,77 @@
 // ============================================
 // Телеграм-бот для Cloudflare Workers (JavaScript)
 // ============================================
-// Этот бот принимает вебхуки от Telegram и обрабатывает команды модерации:
-// бан, кик, мут, варн (с 8 по 10 уровень админки).
-// Все комментарии на русском, чтобы было понятно, что где и как.
+// Бот с 10 уровнями админки, командами модерации и выдачей прав.
+// Все комментарии на русском.
 //
 // Как работает:
-// 1. Telegram отправляет POST-запрос на адрес вашего воркера (вебхук).
-// 2. Воркер разбирает текст сообщения, проверяет уровень админа отправителя
-//    и выполняет соответствующее действие через Telegram Bot API.
-// 3. Для наказаний всегда требуется вторая строка — причина.
+// 1. Telegram присылает вебхук (POST) на адрес воркера.
+// 2. Бот проверяет,是谁 отправил команду, и его уровень админки.
+// 3. Админы из кода (ADMIN_LEVELS) имеют права во ВСЕХ чатах.
+// 4. Админы конкретного чата (выданные через /выдатьадмин) имеют права
+//    ТОЛЬКО в том чате, где была введена команда.
 //
-// Требования:
-// - Уровень 8: мут, варн
-// - Уровень 9: кик
-// - Уровень 10: бан
+// Требования к наказаниям:
+// - Вторая строка сообщения — всегда причина.
+// - Команды работают с префиксом /, $ или без префикса.
+// - Цель можно указать через @id, числовой ID или ответом на сообщение.
+//
 // ============================================
 
 // Токен бота от @BotFather.
-// Если вы планируете использовать секреты Cloudflare, строку ниже можно оставить,
-// а реальный токен задать командой: wrangler secret put BOT_TOKEN
+// Лучше хранить как секрет Cloudflare: wrangler secret put BOT_TOKEN
 const BOT_TOKEN = 'ВАШ_ТОКЕН_БОТА';
 
-// Путь, по которому Telegram будет присылать обновления (вебхук).
-// Полный адрес будет выглядеть как: https://<ваш-воркер>.workers.dev/telegram-webhook
+// Путь вебхука. Полный адрес: https://<воркер>.workers.dev/telegram-webhook
 const WEBHOOK_PATH = '/telegram-webhook';
 
 // ============================================
-// УРОВНИ АДМИНКИ (1 — 10)
+// ЖЁСТКО ЗАДАННЫЕ АДМИНЫ (из кода)
 // ============================================
-// Запишите сюда ID пользователей Telegram и их уровень администратора.
-// Как узнать ID: напишите боту @userinfobot или перешлите сообщение в @getmyid_bot.
-//
-// Уровни:
-// 8 — может мутить и выражать предупреждения
-// 9 — может кикать
-// 10 — может банить
+// Запишите сюда свои Telegram ID и уровень (1-10).
+// Уровни: 8 — мут/варн, 9 — кик, 10 — бан.
+// Как узнать ID: @userinfobot или @getmyid_bot
 const ADMIN_LEVELS = {
-  // Пример: '123456789': 10,
-  // Замените на реальные ID администраторов.
-  '5470857541' : 10,
+  // '123456789': 10,
+  // '987654321': 8,
 };
 
 // ============================================
-// ХРАНИЛИЩЕ ПРЕДУПРЕЖДЕНИЙ (в памяти)
+// АДМИНЫ ТОЛЬКО ДЛЯ КОНКРЕТНОГО ЧАТА
 // ============================================
-// Внимание: при перезапуске или передеплое воркера данные сбросятся.
-// Для постоянного хранения привяжите KV пространство имён в wrangler.toml.
-const userWarns = new Map(); // ключ: userId (строка), значение: количество варнов
+// Выдаются командой /выдатьадмин. Действуют только в том чате,
+// где была введена команда.
+// Ключ: "chatId:userId", значение: уровень (1-10)
+// Внимание: сбрасывается при перезапуске/передеплое воркера.
+const chatAdmins = new Map();
+
+// ============================================
+// ПРЕДУПРЕЖДЕНИЯ ПО ЧАТАМ
+// ============================================
+// Ключ: "chatId:userId", значение: количество варнов (1, 2, 3...)
+const chatWarns = new Map();
 
 // ============================================
 // ПРОВЕРКА ПРАВ АДМИНА
 // ============================================
-// minLevel — минимальный уровень, необходимый для выполнения команды.
-function isAdmin(userId, minLevel) {
+// isGlobalAdmin — проверяет только жёстко заданных админов из кода.
+// Если minLevel не передан — просто проверяет, что пользователь есть в ADMIN_LEVELS.
+function isGlobalAdmin(userId, minLevel) {
   const level = ADMIN_LEVELS[String(userId)];
-  return level !== undefined && level >= minLevel;
+  if (level === undefined) return false;
+  if (minLevel === undefined) return true;
+  return level >= minLevel;
+}
+
+// isAdmin — проверяет глобальных админов И админов конкретного чата.
+function isAdmin(userId, chatId, minLevel) {
+  // 1. Глобальный админ из кода (права во всех чатах)
+  if (isGlobalAdmin(userId, minLevel)) return true;
+
+  // 2. Админ конкретного чата (выданный через /выдатьадмин)
+  const chatKey = `${chatId}:${userId}`;
+  const chatLevel = chatAdmins.get(chatKey);
+  return chatLevel !== undefined && chatLevel >= minLevel;
 }
 
 // ============================================
@@ -91,7 +107,7 @@ function parseCommand(text) {
   if (!text) return null;
   const cleaned = text.trim();
   // Убираем один символ префикса в начале, если он есть (/ или $)
-  const withoutPrefix = cleaned.replace(/^[\/\\$]/, '').trim();
+  const withoutPrefix = cleaned.replace(/^[\/\$]/, '').trim();
   const lines = withoutPrefix.split('\n');
   const firstLine = lines[0];
   const cmdMatch = firstLine.match(/^([а-яёa-z]+)/i);
@@ -107,8 +123,6 @@ function parseCommand(text) {
 // Находит целевого пользователя:
 // 1. Если сообщение — ответ на чужое сообщение, берём автора того сообщения.
 // 2. Иначе ищем в тексте числовой ID или @username.
-//    Важно: для бан/мут/кик Telegram API требует числовой user_id,
-//    поэтому @username без ответа не сработает — просим ответить на сообщение.
 function resolveTarget(message) {
   if (message.reply_to_message && message.reply_to_message.from) {
     return message.reply_to_message.from;
@@ -148,6 +162,13 @@ function extractMinutes(text) {
   return null;
 }
 
+// Извлекает уровень админки из текста (цифра 1-10) для команды /выдатьадмин.
+function extractLevel(text) {
+  const match = text.match(/\b([1-9]|10)\b/);
+  if (match) return parseInt(match[1], 10);
+  return null;
+}
+
 // Извлекает причину: вторая строка и всё, что после неё.
 function extractReason(lines) {
   if (lines.length > 1) {
@@ -156,7 +177,7 @@ function extractReason(lines) {
   return 'Причина не указана';
 }
 // ============================================
-// КОМАНДЫ МОДЕРАЦИИ
+// КОМАНДЫ МОДЕРАЦИИ (бан, кик, мут, варн)
 // ============================================
 
 // Команда: Бан (только 10 уровень)
@@ -164,7 +185,7 @@ function extractReason(lines) {
 //   бан @id [дни]
 //   причина (вторая строка)
 async function handleBan(message, senderId, chatId) {
-  if (!isAdmin(senderId, 10)) {
+  if (!isAdmin(senderId, chatId, 10)) {
     return sendMessage(chatId, '❌ Недостаточно прав. Команда /бан доступна с 10 уровня админки.');
   }
 
@@ -179,6 +200,7 @@ async function handleBan(message, senderId, chatId) {
   const days = extractDays(parsed.firstLine);
   let untilDate = null;
   if (days) {
+    // Telegram API ожидает unix-время (секунды)
     untilDate = Math.floor(Date.now() / 1000) + days * 24 * 60 * 60;
   }
 
@@ -205,7 +227,7 @@ async function handleBan(message, senderId, chatId) {
 //   кик @id
 //   причина (вторая строка)
 async function handleKick(message, senderId, chatId) {
-  if (!isAdmin(senderId, 9)) {
+  if (!isAdmin(senderId, chatId, 9)) {
     return sendMessage(chatId, '❌ Недостаточно прав. Команда /кик доступна с 9 уровня админки.');
   }
 
@@ -238,7 +260,7 @@ async function handleKick(message, senderId, chatId) {
 //   мут @id [минуты]
 //   причина (вторая строка)
 async function handleMute(message, senderId, chatId) {
-  if (!isAdmin(senderId, 8)) {
+  if (!isAdmin(senderId, chatId, 8)) {
     return sendMessage(chatId, '❌ Недостаточно прав. Команда /мут доступна с 8 уровня админки.');
   }
 
@@ -288,12 +310,12 @@ async function handleMute(message, senderId, chatId) {
 // Формат:
 //   варн @id
 //   причина (вторая строка)
-// Система предупреждений:
+// Система предупреждений (считается отдельно для каждого чата):
 //   1 варн   = мут на 5 минут
 //   2 варна  = мут на 30 минут
 //   3 варна  = мут на 5 дней
 async function handleWarn(message, senderId, chatId) {
-  if (!isAdmin(senderId, 8)) {
+  if (!isAdmin(senderId, chatId, 8)) {
     return sendMessage(chatId, '❌ Недостаточно прав. Команда /варн доступна с 8 уровня админки.');
   }
 
@@ -305,14 +327,14 @@ async function handleWarn(message, senderId, chatId) {
     return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение или напишите числовой ID.');
   }
 
-  const userIdStr = String(target.id);
-  const currentWarns = (userWarns.get(userIdStr) || 0) + 1;
-  userWarns.set(userIdStr, currentWarns);
+  const warnKey = `${chatId}:${target.id}`;
+  const currentWarns = (chatWarns.get(warnKey) || 0) + 1;
+  chatWarns.set(warnKey, currentWarns);
 
   let muteMinutes;
   if (currentWarns === 1) muteMinutes = 5;
   else if (currentWarns === 2) muteMinutes = 30;
-  else muteMinutes = 5 * 24 * 60;
+  else muteMinutes = 5 * 24 * 60; // 5 дней
 
   const untilDate = Math.floor(Date.now() / 1000) + muteMinutes * 60;
 
@@ -343,6 +365,177 @@ async function handleWarn(message, senderId, chatId) {
   );
 }
 // ============================================
+// КОМАНДЫ СНЯТИЯ НАКАЗАНИЙ И ВЫДАЧИ АДМИНКИ
+// ============================================
+
+// Команда: Разбан (снятие бан) — 10 уровень
+// Формат:
+//   разбан @id
+//   причина (вторая строка, опционально)
+async function handleUnban(message, senderId, chatId) {
+  if (!isAdmin(senderId, chatId, 10)) {
+    return sendMessage(chatId, '❌ Недостаточно прав. Команда /разбан доступна с 10 уровня админки.');
+  }
+
+  const parsed = parseCommand(message.text);
+  const reason = extractReason(parsed.lines);
+  const target = resolveTarget(message);
+
+  if (!target || !target.id) {
+    return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение или напишите числовой ID.');
+  }
+
+  const result = await telegramApi('unbanChatMember', {
+    chat_id: chatId,
+    user_id: target.id,
+  });
+
+  if (!result.ok) {
+    return sendMessage(chatId, `❌ Ошибка при разбане: ${result.description || 'неизвестная ошибка'}`);
+  }
+
+  await sendMessage(
+    chatId,
+    `✅ Бан снят с пользователя\n<b>Причина:</b> ${reason}`,
+    message.message_id
+  );
+}
+
+// Команда: Размут (снятие мута) — 8 уровень
+// Формат:
+//   размут @id
+//   причина (вторая строка, опционально)
+async function handleUnmute(message, senderId, chatId) {
+  if (!isAdmin(senderId, chatId, 8)) {
+    return sendMessage(chatId, '❌ Недостаточно прав. Команда /размут доступна с 8 уровня админки.');
+  }
+
+  const parsed = parseCommand(message.text);
+  const reason = extractReason(parsed.lines);
+  const target = resolveTarget(message);
+
+  if (!target || !target.id) {
+    return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение или напишите числовой ID.');
+  }
+
+  // Возвращаем все права на отправку сообщений
+  const result = await telegramApi('restrictChatMember', {
+    chat_id: chatId,
+    user_id: target.id,
+    permissions: {
+      can_send_messages: true,
+      can_send_media_messages: true,
+      can_send_polls: true,
+      can_send_other_messages: true,
+      can_add_web_page_previews: true,
+      can_change_info: true,
+      can_invite_users: true,
+      can_pin_messages: true,
+    },
+  });
+
+  if (!result.ok) {
+    return sendMessage(chatId, `❌ Ошибка при размуте: ${result.description || 'неизвестная ошибка'}`);
+  }
+
+  await sendMessage(
+    chatId,
+    `🔊 Мут снят с пользователя\n<b>Причина:</b> ${reason}`,
+    message.message_id
+  );
+}
+
+// Команда: Снять варн — 8 уровень
+// Формат:
+//   снятьварн @id
+//   причина (вторая строка, опционально)
+async function handleUnwarn(message, senderId, chatId) {
+  if (!isAdmin(senderId, chatId, 8)) {
+    return sendMessage(chatId, '❌ Недостаточно прав. Команда /снятьварн доступна с 8 уровня админки.');
+  }
+
+  const parsed = parseCommand(message.text);
+  const reason = extractReason(parsed.lines);
+  const target = resolveTarget(message);
+
+  if (!target || !target.id) {
+    return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение или напишите числовой ID.');
+  }
+
+  const warnKey = `${chatId}:${target.id}`;
+  const currentWarns = chatWarns.get(warnKey) || 0;
+  chatWarns.set(warnKey, Math.max(0, currentWarns - 1));
+
+  await sendMessage(
+    chatId,
+    `✅ Варн снят с пользователя (осталось варнов: ${Math.max(0, currentWarns - 1)})\n<b>Причина:</b> ${reason}`,
+    message.message_id
+  );
+}
+
+// Команда: Выдать админку в текущем чате — только админы из кода (ADMIN_LEVELS)
+// Формат:
+//   выдачаадмин @id 8
+//   или ответ на сообщение + выдачаадмин 8
+// Права выдаются ТОЛЬКО в том чате, где введена команда.
+async function handleGrantAdmin(message, senderId, chatId) {
+  // Только жёстко заданные админы из кода могут выдавать права
+  if (!isGlobalAdmin(senderId)) {
+    return sendMessage(chatId, '❌ Только администраторы из кода (ADMIN_LEVELS) могут выдавать права.');
+  }
+
+  const parsed = parseCommand(message.text);
+  const target = resolveTarget(message);
+
+  if (!target || !target.id) {
+    return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение или напишите числовой ID.');
+  }
+
+  const level = extractLevel(parsed.firstLine);
+  if (!level || level < 1 || level > 10) {
+    return sendMessage(chatId, '❌ Укажите уровень админки от 1 до 10 (например: выдачаадмин @id 8).');
+  }
+
+  const chatKey = `${chatId}:${target.id}`;
+  chatAdmins.set(chatKey, level);
+
+  await sendMessage(
+    chatId,
+    `✅ Пользователю выдан ${level} уровень админки в этом чате.\n<b>Причина:</b> ${extractReason(parsed.lines)}`,
+    message.message_id
+  );
+}
+
+// Команда: Забрать админку в текущем чате — только админы из кода (ADMIN_LEVELS)
+// Формат:
+//   забратьадмин @id
+async function handleRevokeAdmin(message, senderId, chatId) {
+  if (!isGlobalAdmin(senderId)) {
+    return sendMessage(chatId, '❌ Только администраторы из кода (ADMIN_LEVELS) могут забирать права.');
+  }
+
+  const parsed = parseCommand(message.text);
+  const target = resolveTarget(message);
+
+  if (!target || !target.id) {
+    return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение или напишите числовой ID.');
+  }
+
+  const chatKey = `${chatId}:${target.id}`;
+  const hadAdmin = chatAdmins.has(chatKey);
+  chatAdmins.delete(chatKey);
+
+  if (hadAdmin) {
+    await sendMessage(
+      chatId,
+      `✅ Админ rights удалены у пользователя в этом чате.\n<b>Причина:</b> ${extractReason(parsed.lines)}`,
+      message.message_id
+    );
+  } else {
+    await sendMessage(chatId, 'ℹ️ У пользователя не было админ-прав в этом чате.');
+  }
+}
+// ============================================
 // ОБРАБОТЧИК ВХОДЯЩИХ СООБЩЕНИЙ
 // ============================================
 async function processMessage(message) {
@@ -367,20 +560,55 @@ async function processMessage(message) {
     case 'варн':
       await handleWarn(message, senderId, chatId);
       break;
+    case 'разбан':
+      await handleUnban(message, senderId, chatId);
+      break;
+    case 'размут':
+      await handleUnmute(message, senderId, chatId);
+      break;
+    case 'снятьварн':
+    case 'снять_варн':
+      await handleUnwarn(message, senderId, chatId);
+      break;
+    case 'выдатьадмин':
+    case 'выдать_админ':
+    case 'дадатьадмин': // опечатка, но на всякий случай
+      await handleGrantAdmin(message, senderId, chatId);
+      break;
+    case 'забратьадмин':
+    case 'забрать_админ':
+      await handleRevokeAdmin(message, senderId, chatId);
+      break;
     case 'помощь':
     case 'help':
       await sendMessage(chatId, `
 <b>Бот модерации (Cloudflare Workers)</b>
-Команды (нужны права админа 8–10 уровня):
-/бан @id [дни] + новая строка: причина — забанить
-/кик @id + новая строка: причина — кикнуть
-/мут @id [минуты] + новая строка: причина — замьютить
-/варн @id + новая строка: причина — предупреждение
 
-Система варнов:
+Команды наказания (вторая строка — причина):
+/бан @id [дни] — бан (10 уровень)
+/кик @id — кик (9 уровень)
+/мут @id [минуты] — мут (8 уровень)
+/варн @id — предупреждение (8 уровень)
+
+Система варнов (в каждом чате отдельно):
 1 варн = мут 5 минут
 2 варна = мут 30 минут
 3 варна = мут 5 дней
+
+Снятие наказаний:
+/разбан @id — снять бан (10 уровень)
+/размут @id — снять мут (8 уровень)
+/снятьварн @id — убрать 1 варн (8 уровень)
+
+Выдача админки (только в этом чате, только админы из кода):
+/выдатьадмин @id 8 — выдать уровень (1–10)
+/забратьадмин @id — забрать права
+
+Примеры:
+/бан 123456789 7
+Спам в чате
+
+/выдатьадмин 987654321 8
 
 Команды можно писать с префиксом /, $ или без него,
 а также отвечать на сообщение пользователя, чтобы выбрать цель.
@@ -396,12 +624,14 @@ async function processMessage(message) {
 // ============================================
 export default {
   async fetch(request, env, ctx) {
+    // Если токен передан через секреты/переменные окружения Cloudflare, используем его.
     if (env && env.BOT_TOKEN) {
       globalThis.BOT_TOKEN = env.BOT_TOKEN;
     }
 
     const url = new URL(request.url);
 
+    // GET-запрос — проверка, что воркер живой.
     if (request.method === 'GET') {
       return new Response('Telegram бот работает. Используйте POST на /telegram-webhook для вебхука.', {
         status: 200,
@@ -409,13 +639,16 @@ export default {
       });
     }
 
+    // Обработка POST-запроса от Telegram (вебхук).
     if (request.method === 'POST' && url.pathname === WEBHOOK_PATH) {
       try {
         const update = await request.json();
 
+        // Поддерживаем обычное сообщение.
         if (update.message) {
           await processMessage(update.message);
         }
+        // При необходимости можно добавить обработку edited_message, channel_post и т.д.
 
         return new Response('OK', { status: 200 });
       } catch (err) {
@@ -427,5 +660,3 @@ export default {
     return new Response('Not Found', { status: 404 });
   },
 };
-
-
