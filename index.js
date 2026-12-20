@@ -63,15 +63,17 @@ async function getChatAdminLevel(env, chatId, userId) {
 }
 
 async function setChatAdminLevel(env, chatId, userId, level) {
-  if (!env || !env.TEMP_ADMINS_KV) return;
+  if (!env || !env.TEMP_ADMINS_KV) return false;
   const key = `${chatId}:${userId}`;
   await env.TEMP_ADMINS_KV.put(key, String(level));
+  return true;
 }
 
 async function deleteChatAdmin(env, chatId, userId) {
-  if (!env || !env.TEMP_ADMINS_KV) return;
+  if (!env || !env.TEMP_ADMINS_KV) return false;
   const key = `${chatId}:${userId}`;
   await env.TEMP_ADMINS_KV.delete(key);
+  return true;
 }
 
 // ============================================
@@ -519,7 +521,15 @@ async function handleGrantAdmin(message, senderId, chatId, env) {
     return sendMessage(chatId, '❌ Укажите уровень админки от 1 до 10 (например: выдачаадмин @id 8).');
   }
 
-  await setChatAdminLevel(env, chatId, target.id, level);
+  const saved = await setChatAdminLevel(env, chatId, target.id, level);
+
+  if (!saved) {
+    return sendMessage(
+      chatId,
+      `❌ Не удалось сохранить админ-права в базе данных (KV не привязан к воркеру).\nОбратитесь к владельцу бота, чтобы привязать tempAdminsKV.\nВаш ID: ${target.id}, уровень: ${level}`,
+      message.message_id
+    );
+  }
 
   await sendMessage(
     chatId,
@@ -544,7 +554,15 @@ async function handleRevokeAdmin(message, senderId, chatId, env) {
   }
 
   const hadAdmin = await getChatAdminLevel(env, chatId, target.id) !== undefined;
-  await deleteChatAdmin(env, chatId, target.id);
+  const deleted = await deleteChatAdmin(env, chatId, target.id);
+
+  if (!deleted) {
+    return sendMessage(
+      chatId,
+      `❌ Не удалось удалить админ-прав из базы данных (KV не привязан к воркеру).\nОбратитесь к владельцу бота, чтобы привязать tempAdminsKV.`,
+      message.message_id
+    );
+  }
 
   if (hadAdmin) {
     await sendMessage(
