@@ -36,19 +36,40 @@ const ADMIN_LEVELS = {
 };
 
 // ============================================
-// АДМИНЫ ТОЛЬКО ДЛЯ КОНКРЕТНОГО ЧАТА
+// АДМИНЫ ТОЛЬКО ДЛЯ КОНКРЕТНОГО ЧАТА (хранятся в KV)
 // ============================================
 // Выдаются командой /выдатьадмин. Действуют только в том чате,
 // где была введена команда.
-// Ключ: "chatId:userId", значение: уровень (1-10)
-// Внимание: сбрасывается при перезапуске/передеплое воркера.
-const chatAdmins = new Map();
+// Хранятся в tempAdminsKV — не пропадают после деплоя.
+// Ключ в KV: "chatId:userId", значение: строка с уровнем (1-10)
 
 // ============================================
 // ПРЕДУПРЕЖДЕНИЯ ПО ЧАТАМ
 // ============================================
 // Ключ: "chatId:userId", значение: количество варнов (1, 2, 3...)
 const chatWarns = new Map();
+
+// ============================================
+// KV ХЕЛПЕРЫ ДЛЯ ЧАТОВЫХ АДМИНОВ
+// ============================================
+// Ключ в KV: "chatId:userId", значение: строка с уровнем (1-10)
+// Хранится в tempAdminsKV — не пропадает после деплоя.
+async function getChatAdminLevel(env, chatId, userId) {
+  const key = `${chatId}:${userId}`;
+  const value = await env.TEMP_ADMINS_KV.get(key);
+  if (value === null) return undefined;
+  return parseInt(value, 10);
+}
+
+async function setChatAdminLevel(env, chatId, userId, level) {
+  const key = `${chatId}:${userId}`;
+  await env.TEMP_ADMINS_KV.put(key, String(level));
+}
+
+async function deleteChatAdmin(env, chatId, userId) {
+  const key = `${chatId}:${userId}`;
+  await env.TEMP_ADMINS_KV.delete(key);
+}
 
 // ============================================
 // ПРОВЕРКА ПРАВ АДМИНА
@@ -62,14 +83,14 @@ function isGlobalAdmin(userId, minLevel) {
   return level >= minLevel;
 }
 
-// isAdmin — проверяет глобальных админов И админов конкретного чата.
-function isAdmin(userId, chatId, minLevel) {
-  // 1. Глобальный админ из кода (права во всех чатах)
+// isAdmin — проверяет глобальных админов И админов из KV (конкретного чата).
+// async, так как читает из KV.
+async function isAdmin(userId, chatId, minLevel, env) {
+  // 1. Глобальный админ из кода (права во всех чатах, не dépendет от KV)
   if (isGlobalAdmin(userId, minLevel)) return true;
 
-  // 2. Админ конкретного чата (выданный через /выдатьадмин)
-  const chatKey = `${chatId}:${userId}`;
-  const chatLevel = chatAdmins.get(chatKey);
+  // 2. Админ конкретного чата (из KV, выданный через /выдатьадмин)
+  const chatLevel = await getChatAdminLevel(env, chatId, userId);
   return chatLevel !== undefined && chatLevel >= minLevel;
 }
 
@@ -183,8 +204,8 @@ function extractReason(lines) {
 // Формат:
 //   бан @id [дни]
 //   причина (вторая строка)
-async function handleBan(message, senderId, chatId) {
-  if (!isAdmin(senderId, chatId, 10)) {
+async function handleBan(message, senderId, chatId, env) {
+  if (!(await isAdmin(senderId, chatId, 10, env))) {
     return sendMessage(chatId, '❌ Недостаточно прав. Команда /бан доступна с 10 уровня админки.');
   }
 
@@ -225,8 +246,8 @@ async function handleBan(message, senderId, chatId) {
 // Формат:
 //   кик @id
 //   причина (вторая строка)
-async function handleKick(message, senderId, chatId) {
-  if (!isAdmin(senderId, chatId, 9)) {
+async function handleKick(message, senderId, chatId, env) {
+  if (!(await isAdmin(senderId, chatId, 9, env))) {
     return sendMessage(chatId, '❌ Недостаточно прав. Команда /кик доступна с 9 уровня админки.');
   }
 
@@ -258,8 +279,8 @@ async function handleKick(message, senderId, chatId) {
 // Формат:
 //   мут @id [минуты]
 //   причина (вторая строка)
-async function handleMute(message, senderId, chatId) {
-  if (!isAdmin(senderId, chatId, 8)) {
+async function handleMute(message, senderId, chatId, env) {
+  if (!(await isAdmin(senderId, chatId, 8, env))) {
     return sendMessage(chatId, '❌ Недостаточно прав. Команда /мут доступна с 8 уровня админки.');
   }
 
@@ -313,8 +334,8 @@ async function handleMute(message, senderId, chatId) {
 //   1 варн   = мут на 5 минут
 //   2 варна  = мут на 30 минут
 //   3 варна  = мут на 5 дней
-async function handleWarn(message, senderId, chatId) {
-  if (!isAdmin(senderId, chatId, 8)) {
+async function handleWarn(message, senderId, chatId, env) {
+  if (!(await isAdmin(senderId, chatId, 8, env))) {
     return sendMessage(chatId, '❌ Недостаточно прав. Команда /варн доступна с 8 уровня админки.');
   }
 
@@ -371,8 +392,8 @@ async function handleWarn(message, senderId, chatId) {
 // Формат:
 //   разбан @id
 //   причина (вторая строка, опционально)
-async function handleUnban(message, senderId, chatId) {
-  if (!isAdmin(senderId, chatId, 10)) {
+async function handleUnban(message, senderId, chatId, env) {
+  if (!(await isAdmin(senderId, chatId, 10, env))) {
     return sendMessage(chatId, '❌ Недостаточно прав. Команда /разбан доступна с 10 уровня админки.');
   }
 
@@ -404,8 +425,8 @@ async function handleUnban(message, senderId, chatId) {
 // Формат:
 //   размут @id
 //   причина (вторая строка, опционально)
-async function handleUnmute(message, senderId, chatId) {
-  if (!isAdmin(senderId, chatId, 8)) {
+async function handleUnmute(message, senderId, chatId, env) {
+  if (!(await isAdmin(senderId, chatId, 8, env))) {
     return sendMessage(chatId, '❌ Недостаточно прав. Команда /размут доступна с 8 уровня админки.');
   }
 
@@ -448,8 +469,8 @@ async function handleUnmute(message, senderId, chatId) {
 // Формат:
 //   снятьварн @id
 //   причина (вторая строка, опционально)
-async function handleUnwarn(message, senderId, chatId) {
-  if (!isAdmin(senderId, chatId, 8)) {
+async function handleUnwarn(message, senderId, chatId, env) {
+  if (!(await isAdmin(senderId, chatId, 8, env))) {
     return sendMessage(chatId, '❌ Недостаточно прав. Команда /снятьварн доступна с 8 уровня админки.');
   }
 
@@ -477,7 +498,7 @@ async function handleUnwarn(message, senderId, chatId) {
 //   выдачаадмин @id 8
 //   или ответ на сообщение + выдачаадмин 8
 // Права выдаются ТОЛЬКО в том чате, где введена команда.
-async function handleGrantAdmin(message, senderId, chatId) {
+async function handleGrantAdmin(message, senderId, chatId, env) {
   // Только жёстко заданные админы из кода могут выдавать права
   if (!isGlobalAdmin(senderId)) {
     return sendMessage(chatId, '❌ Только администраторы из кода (ADMIN_LEVELS) могут выдавать права.');
@@ -495,8 +516,7 @@ async function handleGrantAdmin(message, senderId, chatId) {
     return sendMessage(chatId, '❌ Укажите уровень админки от 1 до 10 (например: выдачаадмин @id 8).');
   }
 
-  const chatKey = `${chatId}:${target.id}`;
-  chatAdmins.set(chatKey, level);
+  await setChatAdminLevel(env, chatId, target.id, level);
 
   await sendMessage(
     chatId,
@@ -508,7 +528,7 @@ async function handleGrantAdmin(message, senderId, chatId) {
 // Команда: Забрать админку в текущем чате — только админы из кода (ADMIN_LEVELS)
 // Формат:
 //   забратьадмин @id
-async function handleRevokeAdmin(message, senderId, chatId) {
+async function handleRevokeAdmin(message, senderId, chatId, env) {
   if (!isGlobalAdmin(senderId)) {
     return sendMessage(chatId, '❌ Только администраторы из кода (ADMIN_LEVELS) могут забирать права.');
   }
@@ -520,9 +540,8 @@ async function handleRevokeAdmin(message, senderId, chatId) {
     return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение или напишите числовой ID.');
   }
 
-  const chatKey = `${chatId}:${target.id}`;
-  const hadAdmin = chatAdmins.has(chatKey);
-  chatAdmins.delete(chatKey);
+  const hadAdmin = await getChatAdminLevel(env, chatId, target.id) !== undefined;
+  await deleteChatAdmin(env, chatId, target.id);
 
   if (hadAdmin) {
     await sendMessage(
@@ -537,7 +556,7 @@ async function handleRevokeAdmin(message, senderId, chatId) {
 // ============================================
 // ОБРАБОТЧИК ВХОДЯЩИХ СООБЩЕНИЙ
 // ============================================
-async function processMessage(message) {
+async function processMessage(message, env) {
   if (!message || !message.text) return;
 
   const parsed = parseCommand(message.text);
@@ -548,35 +567,35 @@ async function processMessage(message) {
 
   switch (parsed.cmd) {
     case 'бан':
-      await handleBan(message, senderId, chatId);
+      await handleBan(message, senderId, chatId, env);
       break;
     case 'кик':
-      await handleKick(message, senderId, chatId);
+      await handleKick(message, senderId, chatId, env);
       break;
     case 'мут':
-      await handleMute(message, senderId, chatId);
+      await handleMute(message, senderId, chatId, env);
       break;
     case 'варн':
-      await handleWarn(message, senderId, chatId);
+      await handleWarn(message, senderId, chatId, env);
       break;
     case 'разбан':
-      await handleUnban(message, senderId, chatId);
+      await handleUnban(message, senderId, chatId, env);
       break;
     case 'размут':
-      await handleUnmute(message, senderId, chatId);
+      await handleUnmute(message, senderId, chatId, env);
       break;
     case 'снятьварн':
     case 'снять_варн':
-      await handleUnwarn(message, senderId, chatId);
+      await handleUnwarn(message, senderId, chatId, env);
       break;
     case 'выдатьадмин':
     case 'выдать_админ':
     case 'дадатьадмин': // опечатка, но на всякий случай
-      await handleGrantAdmin(message, senderId, chatId);
+      await handleGrantAdmin(message, senderId, chatId, env);
       break;
     case 'забратьадмин':
     case 'забрать_админ':
-      await handleRevokeAdmin(message, senderId, chatId);
+      await handleRevokeAdmin(message, senderId, chatId, env);
       break;
     case 'помощь':
     case 'help':
@@ -645,7 +664,7 @@ export default {
 
         // Поддерживаем обычное сообщение.
         if (update.message) {
-          await processMessage(update.message);
+          await processMessage(update.message, env);
         }
         // При необходимости можно добавить обработку edited_message, channel_post и т.д.
 
