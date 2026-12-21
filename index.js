@@ -155,13 +155,6 @@ const COMMAND_MIN_LEVEL = {
   чужоправа: 3,
 };
 
-// Глобальные команды (только админы из кода)
-const GLOBAL_COMMANDS = [
-  'выдатьадмин', 'забратьадмин',
-  'датьправо', 'забратьправо',
-  'иммунитет', 'снятьиммунитет',
-];
-
 // ============================================
 // ПРОВЕРКА ДОСТУПА К КОМАНДЕ
 // ============================================
@@ -1084,7 +1077,6 @@ async function handleHelp(message, senderId, chatId, env) {
   lines.push('└─────────────────────────────┘');
   lines.push('');
 
-  // Глобальный админ видит всё
   if (isGlobal) {
     lines.push('👑 <b>Статус:</b> Глобальный администратор (из кода)');
     lines.push('🔓 Доступны ВСЕ команды');
@@ -1196,6 +1188,130 @@ async function handleHelp(message, senderId, chatId, env) {
 }
 
 // ============================================
+// ВРЕМЯ НАКАЗАНИЙ (nakazaniaSрок)
+// ============================================
+// Ключ: "mute:{chatId}:{userId}" или "ban:{chatId}:{userId}"
+// Значение: строка с unix timestamp
+
+async function savePunishmentExpiry(env, chatId, userId, type, untilDate) {
+  const nakaz = env.nakazaniaSрок;
+  if (!nakaz) return false;
+  return kvPut(nakaz, type + ':' + chatId + ':' + userId, String(untilDate));
+}
+
+async function removePunishmentExpiry(env, chatId, userId, type) {
+  const nakaz = env.nakazaniaSрок;
+  if (!nakaz) return false;
+  return kvDelete(nakaz, type + ':' + chatId + ':' + userId);
+}
+
+// Снятие ограничений через Telegram API при истечении наказания
+async function expirePunishment(env, chatId, userId, type) {
+  if (type === 'mute') {
+    // Размут — возвращаем все права
+    await telegramApi('restrictChatMember', {
+      chat_id: chatId,
+      user_id: userId,
+      permissions: {
+        can_send_messages: true,
+        can_send_media_messages: true,
+        can_send_polls: true,
+        can_send_other_messages: true,
+        can_add_web_page_previews: true,
+        can_change_info: true,
+        can_invite_users: true,
+        can_pin_messages: true,
+      },
+    });
+  } else if (type === 'ban') {
+    // Разбан
+    await telegramApi('unbanChatMember', { chat_id: chatId, user_id: userId });
+  }
+}
+
+// Уведомление об истёкших наказаниях для конкретного чата (при сообщении)
+async function notifyExpiredPunishmentsChat(chatId, env) {
+  const nakaz = env.nakazaniaSрок;
+  if (!nakaz) return;
+
+  var now = Math.floor(Date.now() / 1000);
+  var prefixes = ['mute:' + chatId + ':', 'ban:' + chatId + ':'];
+
+  for (var p = 0; p < prefixes.length; p++) {
+    var prefix = prefixes[p];
+    var keys = await kvListKeys(nakaz, prefix);
+    for (var i = 0; i < keys.length; i++) {
+      var key = keys[i];
+      var value = await kvGet(nakaz, key);
+      var untilDate = value ? parseInt(value, 10) : 0;
+      if (untilDate > 0 && now >= untilDate) {
+        var parts = key.split(':');
+        // mute:{chatId}:{userId}
+        var type = parts[0];
+        var targetUserId = parts[parts.length - 1];
+
+        // Снимаем ограничение через Telegram API
+        await expirePunishment(env, chatId, parseInt(targetUserId, 10), type);
+
+        // Уведомляем в чате
+        await sendMessage(
+          chatId,
+          type === 'mute'
+            ? '⏰ <b>Мут истёк</b>\nПользователь <code>' + targetUserId + '</code> снова может писать в чате.'
+            : '⏰ <b>Временный бан истёк</b>\nПользователь <code>' + targetUserId + '</code> может снова зайти в чат.'
+        );
+
+        await kvDelete(nakaz, key);
+      }
+    }
+  }
+}
+
+// ============================================
+// CRON TRIGGER (проверка истёкших наказаний)
+// ============================================
+async function runExpiredPunishmentsCheck(env) {
+  const nakaz = env.nakazaniaSрок;
+  if (!nakaz) return;
+
+  var now = Math.floor(Date.now() / 1000);
+  var keys = await kvListKeys(nakaz, '');
+
+  var punishData = [];
+
+  for (var i = 0; i < keys.length; i++) {
+    var key = keys[i];
+    var parts = key.split(':');
+    if (parts.length < 3) continue;
+    var type = parts[0];
+    if (type !== 'mute' && type !== 'ban') continue;
+    var chatId = parts[1];
+    var userId = parts[2];
+    punishData.push({ key: key, type: type, chatId: chatId, userId: userId });
+  }
+
+  for (var j = 0; j < punishData.length; j++) {
+    var item = punishData[j];
+    var value = await kvGet(nakaz, item.key);
+    var untilDate = value ? parseInt(value, 10) : 0;
+    if (untilDate > 0 && now >= untilDate) {
+      // Снимаем ограничение через Telegram API
+      await expirePunishment(env, item.chatId, parseInt(item.userId, 10), item.type);
+
+      // Уведомляем в чате
+      await sendMessage(
+        item.chatId,
+        item.type === 'mute'
+          ? '⏰ <b>Мут истёк</b>\nПользователь <code>' + item.userId + '</code> снова может писать в чате.'
+          : '⏰ <b>Временный бан истёк</b>\nПользователь <code>' + item.userId + '</code> может снова зайти в чат.'
+      );
+
+      await kvDelete(nakaz, item.key);
+    }
+  }
+}
+
+// ============================================
 // ОБРАБОТЧИК ВХОДЯЩИХ СООБЩЕНИЙ
 // ============================================
 async function processMessage(message, env) {
@@ -1277,94 +1393,6 @@ async function processMessage(message, env) {
       break;
     default:
       break;
-  }
-}
-
-// ============================================
-// ВРЕМЯ НАКАЗАНИЙ (nakazaniaSрок)
-// ============================================
-// Ключ: "mute:{chatId}:{userId}" или "ban:{chatId}:{userId}"
-// Значение: строка с unix timestamp
-
-async function savePunishmentExpiry(env, chatId, userId, type, untilDate) {
-  const nakaz = env.nakazaniaSрок;
-  return kvPut(nakaz, type + ':' + chatId + ':' + userId, String(untilDate));
-}
-
-async function removePunishmentExpiry(env, chatId, userId, type) {
-  const nakaz = env.nakazaniaSрок;
-  return kvDelete(nakaz, type + ':' + chatId + ':' + userId);
-}
-
-// Уведомление об истёкших наказаниях для конкретного чата (при сообщении)
-async function notifyExpiredPunishmentsChat(chatId, env) {
-  const nakaz = env.nakazaniaSрок;
-  if (!nakaz) return;
-
-  var now = Math.floor(Date.now() / 1000);
-  var prefixes = ['mute:' + chatId + ':', 'ban:' + chatId + ':'];
-
-  for (var p = 0; p < prefixes.length; p++) {
-    var prefix = prefixes[p];
-    var keys = await kvListKeys(nakaz, prefix);
-    for (var i = 0; i < keys.length; i++) {
-      var key = keys[i];
-      var value = await kvGet(nakaz, key);
-      var untilDate = value ? parseInt(value, 10) : 0;
-      if (untilDate > 0 && now >= untilDate) {
-        var parts = key.split(':');
-        var type = parts[0];
-        var targetUserId = parts[parts.length - 1];
-
-        await sendMessage(
-          chatId,
-          type === 'mute'
-            ? '⏰ <b>Мут истёк</b>\nПользователь <code>' + targetUserId + '</code> снова может писать в чате.'
-            : '⏰ <b>Временный бан истёк</b>\nПользователь <code>' + targetUserId + '</code> может снова зайти в чат.'
-        );
-
-        await kvDelete(nakaz, key);
-      }
-    }
-  }
-}
-
-// ============================================
-// CRON TRIGGER (проверка истёкших наказаний)
-// ============================================
-async function runExpiredPunishmentsCheck(env) {
-  const nakaz = env.nakazaniaSрок;
-  if (!nakaz) return;
-
-  var now = Math.floor(Date.now() / 1000);
-  var keys = await kvListKeys(nakaz, '');
-
-  var punishData = [];
-
-  for (var i = 0; i < keys.length; i++) {
-    var key = keys[i];
-    var parts = key.split(':');
-    if (parts.length < 3) continue;
-    var type = parts[0];
-    if (type !== 'mute' && type !== 'ban') continue;
-    var chatId = parts[1];
-    var userId = parts[2];
-    punishData.push({ key: key, type: type, chatId: chatId, userId: userId });
-  }
-
-  for (var j = 0; j < punishData.length; j++) {
-    var item = punishData[j];
-    var value = await kvGet(nakaz, item.key);
-    var untilDate = value ? parseInt(value, 10) : 0;
-    if (untilDate > 0 && now >= untilDate) {
-      await sendMessage(
-        item.chatId,
-        item.type === 'mute'
-          ? '⏰ <b>Мут истёк</b>\nПользователь <code>' + item.userId + '</code> снова может писать в чате.'
-          : '⏰ <b>Временный бан истёк</b>\nПользователь <code>' + item.userId + '</code> может снова зайти в чат.'
-      );
-      await kvDelete(nakaz, item.key);
-    }
   }
 }
 
