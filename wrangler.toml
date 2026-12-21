@@ -1,23 +1,25 @@
-name = "carxnikto"
+name = "tgbot"
 main = "index.js"
-compatibility_date = "2026-12-20"
-# ...
+compatibility_date = "2026-12-21"
+
+# KV для прав на команды и иммунитета
+[kv_namespaces]
+binding = "pravaNACommands"
+id = "8556f4737b334b2da7395865a23535b7"
+
+# KV для времени истечения наказаний (мут, бан)
 [[kv_namespaces]]
-binding = "tempAdminsKV"
+binding = "nakazaniaSрок"
+id = "f4fa7cb936164646be5877b9dbef6d90"
+
+[[kv_namespaces]]
+binding = "KV_BINDING",
 id = "b20b9495e5d148009144f25c4718b1da"
-# ...
 
-# ...
-[observability.logs]
+
+# Cron Trigger — проверка истёкших наказаний каждый час
+[triggers]
+crons = ["0 * * * *"]
+
+[observability]
 enabled = true
-invocation_logs = true
-persist = true
-# ...
-
-
-# Токен бота лучше хранить как секрет Cloudflare:
-#   wrangler secret put BOT_TOKEN
-# (или раскомментируйте строку ниже только для локального теста — не комитьте токен в git!)
-# [vars]
-# BOT_TOKEN = "ВАШ_ТОКЕН_БОТА"
-
