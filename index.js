@@ -269,9 +269,31 @@ async function checkTargetProtection(senderId, targetId, chatId, env, isPunishme
 // 1. Ответ на сообщение
 // 2. @username или @числовойID
 // 3. Числовой ID
+// Если известен только числовой ID — запрашиваем данные пользователя в чате,
+// чтобы в логах и уведомлениях показывался @username вместо цифрового ID.
+async function enrichTargetUser(target, chatId) {
+  if (!target || !target.id || target.username || !chatId) return target;
+  try {
+    const res = await telegramApi('getChatMember', { chat_id: chatId, user_id: target.id });
+    if (res && res.ok && res.result && res.result.user) {
+      const user = res.result.user;
+      return {
+        id: target.id,
+        username: user.username || target.username || null,
+        first_name: user.first_name || target.first_name || null,
+      };
+    }
+  } catch (e) {
+    // не удалось получить данные — оставляем цель как есть
+  }
+  return target;
+}
+
 async function resolveTarget(message, env) {
+  const chatId = message.chat && message.chat.id;
+
   if (message.reply_to_message && message.reply_to_message.from) {
-    return message.reply_to_message.from;
+    return enrichTargetUser(message.reply_to_message.from, chatId);
   }
 
   const text = message.text || '';
@@ -281,7 +303,7 @@ async function resolveTarget(message, env) {
     const username = usernameMatch[1];
     const numeric = username.match(/^(\d{5,})$/);
     if (numeric) {
-      return { id: parseInt(numeric[1], 10), username: null, first_name: null };
+      return enrichTargetUser({ id: parseInt(numeric[1], 10), username: null, first_name: null }, chatId);
     }
     try {
       const chatResult = await telegramApi('getChat', { chat_id: '@' + username });
@@ -300,7 +322,7 @@ async function resolveTarget(message, env) {
 
   const idMatch = text.match(/\b(\d{5,})\b/);
   if (idMatch) {
-    return { id: parseInt(idMatch[1], 10), username: null, first_name: null };
+    return enrichTargetUser({ id: parseInt(idMatch[1], 10), username: null, first_name: null }, chatId);
   }
 
   return null;
@@ -309,12 +331,19 @@ async function resolveTarget(message, env) {
 function userMention(target) {
   if (!target) return 'неизвестный пользователь';
   const id = target.id;
-  const displayName = target.first_name || (target.username ? '@' + target.username : null);
+  const displayName = target.username ? '@' + target.username : (target.first_name || null);
   if (id) {
     return '<a href="tg://user?id=' + id + '">' + escapeHtml(displayName || String(id)) + '</a>';
   }
   if (target.username) return '@' + escapeHtml(target.username);
   return escapeHtml('неизвестный пользователь');
+}
+
+// Кликабельное слово «Пользователь» со ссылкой на профиль.
+function userLink(target) {
+  const id = target && typeof target === 'object' ? target.id : target;
+  if (!id) return 'Пользователь';
+  return '<a href="tg://user?id=' + id + '">Пользователь</a>';
 }
 
 function extractReason(lines) {
@@ -510,14 +539,22 @@ async function sendMessage(chatId, text, replyToMessageId) {
 // СРОКИ НАКАЗАНИЙ И ВАРНЫ (nakazaniaSrok)
 // ============================================
 // Ключи:
-//   mute:{chatId}:{userId} -> JSON { until, name, username, reason, by }
-//   ban:{chatId}:{userId}  -> JSON { until, name, username, reason, by }
+//   mute:{chatId}:{userId} -> JSON { until, name, username, reason, by, byId }
+//   ban:{chatId}:{userId}  -> JSON { until, name, username, reason, by, byId }
+//   (by — @username модератора, byId — его цифровой ID)
 //   warn:{chatId}:{userId} -> строка с количеством варнов
 function getPunishmentKV(env) {
   return env ? env.nakazaniaSrok : null;
 }
 
-async function savePunishment(env, chatId, userId, type, until, target, reason, byId) {
+// @username модератора (если username нет — fallback на числовой ID).
+function getModeratorUsername(message, senderId) {
+  const from = message && message.from;
+  if (from && from.username) return '@' + from.username;
+  return senderId ? String(senderId) : null;
+}
+
+async function savePunishment(env, chatId, userId, type, until, target, reason, byUsername, byId) {
   const kv = getPunishmentKV(env);
   if (!kv) return false;
   const payload = {
@@ -525,7 +562,8 @@ async function savePunishment(env, chatId, userId, type, until, target, reason, 
     name: target && target.first_name ? target.first_name : null,
     username: target && target.username ? target.username : null,
     reason: reason || null,
-    by: byId || null,
+    by: byUsername || null,
+    byId: byId || null,
   };
   return kvPut(kv, type + ':' + chatId + ':' + userId, JSON.stringify(payload));
 }
@@ -544,6 +582,8 @@ function parsePunishmentValue(raw) {
         name: parsed.name || null,
         username: parsed.username || null,
         reason: parsed.reason || null,
+        by: parsed.by || null,
+        byId: parsed.byId || null,
       };
     }
   } catch (e) {
@@ -640,15 +680,14 @@ async function handleBan(message, senderId, chatId, env) {
   }
 
   if (duration) {
-    await savePunishment(env, chatId, target.id, 'ban', duration.until, target, reason, senderId);
+    await savePunishment(env, chatId, target.id, 'ban', duration.until, target, reason, getModeratorUsername(message, senderId), senderId);
   } else {
     await removePunishment(env, chatId, target.id, 'ban');
   }
 
   await sendMessage(
     chatId,
-    '🔨 <b>Пользователь забанен' + (duration ? ' на ' + formatDuration(duration.seconds) : ' навсегда') + '</b>\n' +
-    '👤 <b>Цель:</b> ' + userMention(target) + '\n' +
+    '🔨 <b>' + userLink(target) + ' забанен' + (duration ? ' на ' + formatDuration(duration.seconds) : ' навсегда') + '</b>\n' +
     '📝 <b>Причина:</b> ' + escapeHtml(reason),
     message.message_id
   );
@@ -669,8 +708,7 @@ async function handleKick(message, senderId, chatId, env) {
 
   await sendMessage(
     chatId,
-    '👢 <b>Пользователь кикнут</b>\n' +
-    '👤 <b>Цель:</b> ' + userMention(target) + '\n' +
+    '👢 <b>' + userLink(target) + ' кикнут</b>\n' +
     '📝 <b>Причина:</b> ' + escapeHtml(reason),
     message.message_id
   );
@@ -699,15 +737,14 @@ async function handleMute(message, senderId, chatId, env) {
   }
 
   if (duration) {
-    await savePunishment(env, chatId, target.id, 'mute', duration.until, target, reason, senderId);
+    await savePunishment(env, chatId, target.id, 'mute', duration.until, target, reason, getModeratorUsername(message, senderId), senderId);
   } else {
     await removePunishment(env, chatId, target.id, 'mute');
   }
 
   await sendMessage(
     chatId,
-    '🔇 <b>Пользователь замьючен' + (duration ? ' на ' + formatDuration(duration.seconds) : ' навсегда') + '</b>\n' +
-    '👤 <b>Цель:</b> ' + userMention(target) + '\n' +
+    '🔇 <b>' + userLink(target) + ' замьючен' + (duration ? ' на ' + formatDuration(duration.seconds) : ' навсегда') + '</b>\n' +
     '📝 <b>Причина:</b> ' + escapeHtml(reason),
     message.message_id
   );
@@ -741,12 +778,11 @@ async function handleWarn(message, senderId, chatId, env) {
   }
 
   await setWarnCount(env, chatId, target.id, newWarns);
-  await savePunishment(env, chatId, target.id, 'mute', until, target, 'Варн ' + newWarns + '/3: ' + reason, senderId);
+  await savePunishment(env, chatId, target.id, 'mute', until, target, 'Варн ' + newWarns + '/3: ' + reason, getModeratorUsername(message, senderId), senderId);
 
   await sendMessage(
     chatId,
-    '⚠️ <b>Предупреждение ' + newWarns + '/3 выдано</b>\n' +
-    '👤 <b>Цель:</b> ' + userMention(target) + '\n' +
+    '⚠️ <b>' + userLink(target) + ' получил предупреждение ' + newWarns + '/3</b>\n' +
     '📝 <b>Причина:</b> ' + escapeHtml(reason) + '\n' +
     '🔇 <b>Мут на ' + formatDuration(muteSeconds) + '</b>',
     message.message_id
@@ -769,8 +805,7 @@ async function handleUnban(message, senderId, chatId, env) {
 
   await sendMessage(
     chatId,
-    '✅ <b>Бан снят</b>\n' +
-    '👤 <b>Цель:</b> ' + userMention(target) + '\n' +
+    '✅ <b>' + userLink(target) + ' разбанен</b>\n' +
     '📝 <b>Причина:</b> ' + escapeHtml(reason),
     message.message_id
   );
@@ -793,8 +828,7 @@ async function handleUnmute(message, senderId, chatId, env) {
 
   await sendMessage(
     chatId,
-    '🔊 <b>Мут снят</b>\n' +
-    '👤 <b>Цель:</b> ' + userMention(target) + '\n' +
+    '🔊 <b>' + userLink(target) + ' размьючен</b>\n' +
     '📝 <b>Причина:</b> ' + escapeHtml(reason),
     message.message_id
   );
@@ -811,8 +845,7 @@ async function handleUnwarn(message, senderId, chatId, env) {
 
   await sendMessage(
     chatId,
-    '✅ <b>Варн снят (1 шт.)</b>\n' +
-    '👤 <b>Цель:</b> ' + userMention(target) + '\n' +
+    '✅ <b>' + userLink(target) + ' — снят 1 варн</b>\n' +
     '📊 <b>Осталось варнов:</b> ' + newWarns + '/3\n' +
     '📝 <b>Причина:</b> ' + escapeHtml(reason),
     message.message_id
@@ -828,8 +861,7 @@ async function handleUnwarnAll(message, senderId, chatId, env) {
 
   await sendMessage(
     chatId,
-    '🧹 <b>Все варны сняты</b>\n' +
-    '👤 <b>Цель:</b> ' + userMention(target) + '\n' +
+    '🧹 <b>' + userLink(target) + ' — все варны сняты</b>\n' +
     '📊 <b>Варнов осталось:</b> 0/3\n' +
     '📝 <b>Причина:</b> ' + escapeHtml(reason),
     message.message_id
@@ -868,7 +900,7 @@ async function handleGrantAdmin(message, senderId, chatId, env) {
   await sendMessage(
     chatId,
     '👑 <b>Админ-права выданы</b>\n' +
-    '👤 <b>Пользователь:</b> ' + userMention(target) + '\n' +
+    '👤 <b>' + userLink(target) + ':</b> ' + userMention(target) + '\n' +
     '🎖️ <b>Уровень:</b> ' + level + '\n' +
     '📝 <b>Причина:</b> ' + escapeHtml(extractReason(parsed.lines)),
     message.message_id
@@ -901,7 +933,7 @@ async function handleRevokeAdmin(message, senderId, chatId, env) {
   await sendMessage(
     chatId,
     '👑 <b>Админ-права удалены</b>\n' +
-    '👤 <b>Пользователь:</b> ' + userMention(target) + '\n' +
+    '👤 <b>' + userLink(target) + ':</b> ' + userMention(target) + '\n' +
     '📝 <b>Причина:</b> ' + escapeHtml(extractReason(parsed.lines)),
     message.message_id
   );
@@ -940,7 +972,7 @@ async function handleGrantPermission(message, senderId, chatId, env) {
   await sendMessage(
     chatId,
     '🔐 <b>Права выданы</b>\n' +
-    '👤 <b>Пользователь:</b> ' + userMention(target) + '\n' +
+    '👤 <b>' + userLink(target) + ':</b> ' + userMention(target) + '\n' +
     '🛠️ <b>Команды:</b> ' + commands.map(function(c) { return '/' + c; }).join(', ') + '\n' +
     '📝 <b>Причина:</b> ' + escapeHtml(extractReason(parsed.lines)),
     message.message_id
@@ -979,7 +1011,7 @@ async function handleRevokePermission(message, senderId, chatId, env) {
   await sendMessage(
     chatId,
     '🔓 <b>Права удалены</b>\n' +
-    '👤 <b>Пользователь:</b> ' + userMention(target) + '\n' +
+    '👤 <b>' + userLink(target) + ':</b> ' + userMention(target) + '\n' +
     '🛠️ <b>Команды:</b> ' + (removeAll ? 'все' : commands.map(function(c) { return '/' + c; }).join(', ')) + '\n' +
     '📝 <b>Причина:</b> ' + escapeHtml(extractReason(parsed.lines)),
     message.message_id
@@ -1027,7 +1059,7 @@ async function handleViewPermissions(message, senderId, chatId, env, forceSelf) 
 
   const lines = [];
   lines.push('🔐 <b>Права пользователя</b>');
-  lines.push('👤 <b>Пользователь:</b> ' + (viewTarget ? userMention(viewTarget) : 'Вы'));
+  lines.push('👤 <b>' + userLink(viewUserId) + ':</b> ' + (viewTarget ? userMention(viewTarget) : 'Вы'));
   lines.push('🎖️ <b>Уровень админки:</b> ' + adminText);
   lines.push('🛡️ <b>Иммунитет:</b> ' + immunityText);
   lines.push('🛠️ <b>Персональные команды:</b>');
@@ -1071,9 +1103,9 @@ async function handleImmunity(message, senderId, chatId, env) {
   await sendMessage(
     chatId,
     '🛡️ <b>Иммунитет выдан</b>\n' +
-    '👤 <b>Пользователь:</b> ' + userMention(target) + '\n' +
+    '👤 <b>' + userLink(target) + ':</b> ' + userMention(target) + '\n' +
     '📝 <b>Причина:</b> ' + escapeHtml(extractReason(parsed.lines)) + '\n' +
-    'ℹ️ Пользователь защищён от всех команд в этом чате, кроме команд администраторов из кода.',
+    'ℹ️ ' + userLink(target) + ' защищён от всех команд в этом чате, кроме команд администраторов из кода.',
     message.message_id
   );
 }
@@ -1098,7 +1130,7 @@ async function handleRevokeImmunity(message, senderId, chatId, env) {
   await sendMessage(
     chatId,
     '🔓 <b>Иммунитет снят</b>\n' +
-    '👤 <b>Пользователь:</b> ' + userMention(target) + '\n' +
+    '👤 <b>' + userLink(target) + ':</b> ' + userMention(target) + '\n' +
     '📝 <b>Причина:</b> ' + escapeHtml(extractReason(parsed.lines)),
     message.message_id
   );
@@ -1208,10 +1240,23 @@ async function handleHelp(message, senderId, chatId, env) {
       lines.push('💡 Вы можете использовать только те команды, на которые у вас есть право.');
     }
 
+    // Команды код-админов показываем в общей помощи всем, у кого нет к ним доступа по уровню.
+    if (!isGlobal) {
+      lines.push('');
+      lines.push('👑 <b>Только для код-администраторов:</b>');
+      lines.push('/датьправо @id &lt;команда...&gt;');
+      lines.push('/забратьправо @id &lt;команда... | все&gt;');
+      lines.push('/иммунитет @id');
+      lines.push('/снятьиммунитет @id');
+      lines.push('/выдатьадмин @id &lt;уровень 1–10&gt;');
+      lines.push('/забратьадмин @id');
+      lines.push('ℹ️ Эти команды доступны только администраторам из кода (ADMIN_LEVELS).');
+    }
+
     lines.push('');
     lines.push('🛡️ <b>Защита:</b> глобальные админы из кода защищены от всех, кроме других код-админов; пользователей с иммунитетом могут наказывать только код-админы.');
     lines.push('');
-    lines.push('📋 <b>Цель:</b> @username, числовой ID или ответ на сообщение.');
+    lines.push('📋 <b>Как указать пользователя:</b> @username, числовой ID или ответ на сообщение.');
     lines.push('Команды работают с префиксом /, $ или без него.');
 
     const text = lines.join('\n');
@@ -1273,10 +1318,10 @@ async function runExpiredPunishmentsCheck(env) {
 
     await expirePunishment(chatId, userId, type);
 
-    const mention = userMention({ id: userId, first_name: data.name, username: data.username });
+    const mention = userLink(userId);
     const text = type === 'mute'
-      ? '⏰ <b>Мут истёк</b>\n👤 Пользователь ' + mention + ' снова может писать в чате.'
-      : '⏰ <b>Временный бан истёк</b>\n👤 Пользователь ' + mention + ' может снова зайти в чат.';
+      ? '⏰ <b>Мут истёк</b>\n' + mention + ' снова может писать в чате.'
+      : '⏰ <b>Временный бан истёк</b>\n' + mention + ' может снова зайти в чат.';
     await sendMessage(chatId, text);
 
     await kvDelete(kv, key);
