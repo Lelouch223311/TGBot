@@ -151,7 +151,16 @@ const COMMAND_MIN_LEVEL = {
   размут: 8,
   снятьварн: 8,
   снятьварны: 8,
+  моиправа: 3,
+  чужоправа: 3,
 };
+
+// Глобальные команды (только админы из кода)
+const GLOBAL_COMMANDS = [
+  'выдатьадмин', 'забратьадмин',
+  'датьправо', 'забратьправо',
+  'иммунитет', 'снятьиммунитет',
+];
 
 // ============================================
 // ПРОВЕРКА ДОСТУПА К КОМАНДЕ
@@ -174,6 +183,8 @@ async function canUseCommand(userId, chatId, cmd, env) {
 // ЗАЩИТА ЦЕЛИ (глобальные админы и иммунитет)
 // ============================================
 async function checkTargetProtection(senderId, targetId, chatId, env) {
+  if (targetId === null) return null; // не удалось разрешить, отдадим ошибку в хендлере
+
   if (isGlobalAdmin(targetId) && !isGlobalAdmin(senderId)) {
     return {
       blocked: true,
@@ -192,54 +203,76 @@ async function checkTargetProtection(senderId, targetId, chatId, env) {
 }
 
 // ============================================
-// ВРЕМЯ НАКАЗАНИЙ (nakazaniaSрок)
+// РАЗРЕШЕНИЕ ЦЕЛЕВОГО ПОЛЬЗОВАТЕЛЯ
 // ============================================
-// Ключ: "mute:{chatId}:{userId}" или "ban:{chatId}:{userId}"
-// Значение: строка с unix timestamp
+// Поддерживает:
+// 1. Ответ на сообщение
+// 2. @username (текстовый формат, например @frontnederVTG)
+// 3. Числовой ID (например 5470857541 или @5470857541)
 
-async function savePunishmentExpiry(env, chatId, userId, type, untilDate) {
-  const nakaz = env.nakazaniaSрок;
-  return kvPut(nakaz, type + ':' + chatId + ':' + userId, String(untilDate));
-}
-
-async function removePunishmentExpiry(env, chatId, userId, type) {
-  const nakaz = env.nakazaniaSрок;
-  return kvDelete(nakaz, type + ':' + chatId + ':' + userId);
-}
-
-// Уведомление об истёкших наказаниях для конкретного чата (при сообщении)
-async function notifyExpiredPunishmentsChat(chatId, env) {
-  const nakaz = env.nakazaniaSрок;
-  if (!nakaz) return;
-
-  const now = Math.floor(Date.now() / 1000);
-  const prefixes = ['mute:' + chatId + ':', 'ban:' + chatId + ':'];
-
-  for (var p = 0; p < prefixes.length; p++) {
-    const prefix = prefixes[p];
-    const keys = await kvListKeys(nakaz, prefix);
-    for (var i = 0; i < keys.length; i++) {
-      const key = keys[i];
-      const value = await kvGet(nakaz, key);
-      const untilDate = value ? parseInt(value, 10) : 0;
-      if (untilDate > 0 && now >= untilDate) {
-        const parts = key.split(':');
-        // mute:{chatId}:{userId}
-        const type = parts[0];
-        const targetUserId = parts[parts.length - 1];
-
-        await sendMessage(
-          chatId,
-          type === 'mute'
-            ? '⏰ <b>Мут истёк</b>\nПользователь <code>' + targetUserId + '</code> снова может писать в чате.'
-            : '⏰ <b>Временный бан истёк</b>\nПользователь <code>' + targetUserId + '</code> может снова зайти в чат.'
-        );
-
-        await kvDelete(nakaz, key);
-      }
-    }
+async function resolveTarget(message, env) {
+  // 1. Ответ на сообщение
+  if (message.reply_to_message && message.reply_to_message.from) {
+    return message.reply_to_message.from;
   }
+
+  var text = message.text || '';
+
+  // 2. @username (текстовый формат)
+  var usernameMatch = text.match(/@([\w_]+)/);
+  if (usernameMatch) {
+    var username = usernameMatch[1];
+
+    // Проверяем, не числовой ли это ID с @
+    var idFromUsername = username.match(/^(\d{5,})$/);
+    if (idFromUsername) {
+      return { id: parseInt(idFromUsername[1], 10), username: null };
+    }
+
+    // Пытаемся разрешить @username в numeric ID через getChat
+    try {
+      var chatResult = await telegramApi('getChat', { chat_id: '@' + username });
+      if (chatResult.ok && chatResult.result && chatResult.result.id) {
+        return { id: chatResult.result.id, username: username };
+      }
+    } catch (e) {
+      // игнорируем ошибку, вернём username без id
+    }
+
+    return { id: null, username: username };
+  }
+
+  // 3. Числовой ID без @
+  var idMatch = text.match(/\b(\d{5,})\b/);
+  if (idMatch) {
+    return { id: parseInt(idMatch[1], 10), username: null };
+  }
+
+  return null;
 }
+
+function userMention(target) {
+  if (target && target.username) return '@' + target.username;
+  return '<code>' + target.id + '</code>';
+}
+
+function extractReason(lines) {
+  if (lines.length > 1) {
+    return lines.slice(1).join('\n').trim();
+  }
+  return 'Причина не указана';
+}
+
+function extractLevel(text) {
+  var match = text.match(/\b([1-9]|10)\b/);
+  if (match) return parseInt(match[1], 10);
+  return null;
+}
+
+// ============================================
+// ГЛОБАЛЬНЫЕ ВАРНЫ (в памяти)
+// ============================================
+var chatWarns = new Map();
 
 // ============================================
 // TELEGRAM API
@@ -353,53 +386,6 @@ function parseCommand(text) {
   };
 }
 
-function resolveTarget(message) {
-  // 1. Ответ на сообщение
-  if (message.reply_to_message && message.reply_to_message.from) {
-    return message.reply_to_message.from;
-  }
-
-  var text = message.text || '';
-
-  // 2. Числовой ID (включая @5470857541 или просто 5470857541)
-  var idMatch = text.match(/@(?:(\d{5,}))|(\b\d{5,}\b)/);
-  if (idMatch) {
-    var id = idMatch[1] || idMatch[2];
-    return { id: parseInt(id, 10), username: null };
-  }
-
-  // 3. @username
-  var usernameMatch = text.match(/@([\w_]+)/);
-  if (usernameMatch) {
-    return { id: null, username: usernameMatch[1] };
-  }
-
-  return null;
-}
-
-function userMention(target) {
-  if (target && target.username) return '@' + target.username;
-  return '<code>' + target.id + '</code>';
-}
-
-function extractReason(lines) {
-  if (lines.length > 1) {
-    return lines.slice(1).join('\n').trim();
-  }
-  return 'Причина не указана';
-}
-
-function extractLevel(text) {
-  var match = text.match(/\b([1-9]|10)\b/);
-  if (match) return parseInt(match[1], 10);
-  return null;
-}
-
-// ============================================
-// ГЛОБАЛЬНЫЕ ВАРНЫ (в памяти)
-// ============================================
-var chatWarns = new Map();
-
 // ============================================
 // КОМАНДЫ МОДЕРАЦИИ
 // ============================================
@@ -415,12 +401,20 @@ async function handleBan(message, senderId, chatId, env) {
 
   var parsed = parseCommand(message.text);
   var reason = extractReason(parsed.lines);
-  var target = resolveTarget(message);
+  var target = await resolveTarget(message, env);
 
-  if (!target || !target.id) {
+  if (!target || (!target.id && !target.username)) {
     return sendMessage(
       chatId,
-      '❌ Укажите пользователя: ответьте на его сообщение или напишите числовой ID.\nПример: <code>/бан @id 7 дней</code>\nНарушение правил',
+      '❌ Укажите пользователя: ответьте на его сообщение, напишите числовой ID или @username.\nПример: <code>/бан @frontnederVTG 7 дней</code>\nНарушение правил',
+      message.message_id
+    );
+  }
+
+  if (!target.id) {
+    return sendMessage(
+      chatId,
+      '❌ Не удалось определить числовой ID пользователя <code>' + target.username + '</code>. Используйте ответ на сообщение или числовой ID.',
       message.message_id
     );
   }
@@ -475,10 +469,18 @@ async function handleKick(message, senderId, chatId, env) {
 
   var parsed = parseCommand(message.text);
   var reason = extractReason(parsed.lines);
-  var target = resolveTarget(message);
+  var target = await resolveTarget(message, env);
 
-  if (!target || !target.id) {
-    return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение или напишите числовой ID.', message.message_id);
+  if (!target || (!target.id && !target.username)) {
+    return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение, напишите числовой ID или @username.', message.message_id);
+  }
+
+  if (!target.id) {
+    return sendMessage(
+      chatId,
+      '❌ Не удалось определить числовой ID пользователя <code>' + target.username + '</code>. Используйте ответ на сообщение или числовой ID.',
+      message.message_id
+    );
   }
 
   var protection = await checkTargetProtection(senderId, target.id, chatId, env);
@@ -513,12 +515,20 @@ async function handleMute(message, senderId, chatId, env) {
 
   var parsed = parseCommand(message.text);
   var reason = extractReason(parsed.lines);
-  var target = resolveTarget(message);
+  var target = await resolveTarget(message, env);
 
-  if (!target || !target.id) {
+  if (!target || (!target.id && !target.username)) {
     return sendMessage(
       chatId,
-      '❌ Укажите пользователя: ответьте на его сообщение или напишите числовой ID.\nПример: <code>/мут @id 10 минут</code>\nНарушение правил',
+      '❌ Укажите пользователя: ответьте на его сообщение, напишите числовой ID или @username.\nПример: <code>/мут @frontnederVTG 10 минут</code>\nНарушение правил',
+      message.message_id
+    );
+  }
+
+  if (!target.id) {
+    return sendMessage(
+      chatId,
+      '❌ Не удалось определить числовой ID пользователя <code>' + target.username + '</code>. Используйте ответ на сообщение или числовой ID.',
       message.message_id
     );
   }
@@ -579,10 +589,18 @@ async function handleWarn(message, senderId, chatId, env) {
 
   var parsed = parseCommand(message.text);
   var reason = extractReason(parsed.lines);
-  var target = resolveTarget(message);
+  var target = await resolveTarget(message, env);
 
-  if (!target || !target.id) {
-    return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение или напишите числовой ID.', message.message_id);
+  if (!target || (!target.id && !target.username)) {
+    return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение, напишите числовой ID или @username.', message.message_id);
+  }
+
+  if (!target.id) {
+    return sendMessage(
+      chatId,
+      '❌ Не удалось определить числовой ID пользователя <code>' + target.username + '</code>. Используйте ответ на сообщение или числовой ID.',
+      message.message_id
+    );
   }
 
   var protection = await checkTargetProtection(senderId, target.id, chatId, env);
@@ -646,10 +664,10 @@ async function handleUnban(message, senderId, chatId, env) {
 
   var parsed = parseCommand(message.text);
   var reason = extractReason(parsed.lines);
-  var target = resolveTarget(message);
+  var target = await resolveTarget(message, env);
 
   if (!target || !target.id) {
-    return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение или напишите числовой ID.', message.message_id);
+    return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение, напишите числовой ID или @username.', message.message_id);
   }
 
   var protection = await checkTargetProtection(senderId, target.id, chatId, env);
@@ -684,10 +702,10 @@ async function handleUnmute(message, senderId, chatId, env) {
 
   var parsed = parseCommand(message.text);
   var reason = extractReason(parsed.lines);
-  var target = resolveTarget(message);
+  var target = await resolveTarget(message, env);
 
   if (!target || !target.id) {
-    return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение или напишите числовой ID.', message.message_id);
+    return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение, напишите числовой ID или @username.', message.message_id);
   }
 
   var protection = await checkTargetProtection(senderId, target.id, chatId, env);
@@ -736,10 +754,10 @@ async function handleUnwarn(message, senderId, chatId, env) {
 
   var parsed = parseCommand(message.text);
   var reason = extractReason(parsed.lines);
-  var target = resolveTarget(message);
+  var target = await resolveTarget(message, env);
 
   if (!target || !target.id) {
-    return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение или напишите числовой ID.', message.message_id);
+    return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение, напишите числовой ID или @username.', message.message_id);
   }
 
   var protection = await checkTargetProtection(senderId, target.id, chatId, env);
@@ -773,10 +791,10 @@ async function handleUnwarnAll(message, senderId, chatId, env) {
 
   var parsed = parseCommand(message.text);
   var reason = extractReason(parsed.lines);
-  var target = resolveTarget(message);
+  var target = await resolveTarget(message, env);
 
   if (!target || !target.id) {
-    return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение или напишите числовой ID.', message.message_id);
+    return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение, напишите числовой ID или @username.', message.message_id);
   }
 
   var protection = await checkTargetProtection(senderId, target.id, chatId, env);
@@ -811,10 +829,10 @@ async function handleGrantAdmin(message, senderId, chatId, env) {
   }
 
   var parsed = parseCommand(message.text);
-  var target = resolveTarget(message);
+  var target = await resolveTarget(message, env);
 
   if (!target || !target.id) {
-    return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение или напишите числовой ID.', message.message_id);
+    return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение, напишите числовой ID или @username.', message.message_id);
   }
 
   var level = extractLevel(parsed.firstLine);
@@ -847,10 +865,10 @@ async function handleRevokeAdmin(message, senderId, chatId, env) {
   }
 
   var parsed = parseCommand(message.text);
-  var target = resolveTarget(message);
+  var target = await resolveTarget(message, env);
 
   if (!target || !target.id) {
-    return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение или напишите числовой ID.', message.message_id);
+    return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение, напишите числовой ID или @username.', message.message_id);
   }
 
   var data = await getUserData(env, chatId, target.id);
@@ -884,10 +902,10 @@ async function handleGrantPermission(message, senderId, chatId, env) {
   }
 
   var parsed = parseCommand(message.text);
-  var target = resolveTarget(message);
+  var target = await resolveTarget(message, env);
 
   if (!target || !target.id) {
-    return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение или напишите числовой ID.', message.message_id);
+    return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение, напишите числовой ID или @username.', message.message_id);
   }
 
   var cmdMatch = parsed.firstLine.match(/\b(бан|кик|мут|варн|разбан|размут|снятьварн|снятьварны)\b/i);
@@ -922,10 +940,10 @@ async function handleRevokePermission(message, senderId, chatId, env) {
   }
 
   var parsed = parseCommand(message.text);
-  var target = resolveTarget(message);
+  var target = await resolveTarget(message, env);
 
   if (!target || !target.id) {
-    return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение или напишите числовой ID.', message.message_id);
+    return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение, напишите числовой ID или @username.', message.message_id);
   }
 
   var cmdMatch = parsed.firstLine.match(/\b(бан|кик|мут|варн|разбан|размут|снятьварн|снятьварны)\b/i);
@@ -961,7 +979,7 @@ async function handleViewPermissions(message, senderId, chatId, env) {
   }
 
   var parsed = parseCommand(message.text);
-  var target = resolveTarget(message);
+  var target = await resolveTarget(message, env);
   var viewSelf = !target || !target.id;
   var viewUserId = viewSelf ? senderId : target.id;
 
@@ -1001,10 +1019,10 @@ async function handleImmunity(message, senderId, chatId, env) {
   }
 
   var parsed = parseCommand(message.text);
-  var target = resolveTarget(message);
+  var target = await resolveTarget(message, env);
 
   if (!target || !target.id) {
-    return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение или напишите числовой ID.', message.message_id);
+    return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение, напишите числовой ID или @username.', message.message_id);
   }
 
   if (isGlobalAdmin(target.id)) {
@@ -1033,10 +1051,10 @@ async function handleRevokeImmunity(message, senderId, chatId, env) {
   }
 
   var parsed = parseCommand(message.text);
-  var target = resolveTarget(message);
+  var target = await resolveTarget(message, env);
 
   if (!target || !target.id) {
-    return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение или напишите числовой ID.', message.message_id);
+    return sendMessage(chatId, '❌ Укажите пользователя: ответьте на его сообщение, напишите числовой ID или @username.', message.message_id);
   }
 
   await setImmunity(env, chatId, target.id, false);
@@ -1048,6 +1066,137 @@ async function handleRevokeImmunity(message, senderId, chatId, env) {
     '📝 <b>Причина:</b> ' + extractReason(parsed.lines),
     message.message_id
   );
+}
+
+// ============================================
+// КОМАНДА ПОМОЩЬ (фильтрация по уровню админки)
+// ============================================
+
+async function handleHelp(message, senderId, chatId, env) {
+  var senderLevel = await getChatAdminLevel(env, chatId, senderId);
+  var isGlobal = isGlobalAdmin(senderId);
+
+  var lines = [];
+  lines.push('┌─────────────────────────────┐');
+  lines.push('│     🤖 БОТ МОДЕРАЦИИ        │');
+  lines.push('│   Cloudflare Workers        │');
+  lines.push('└─────────────────────────────┘');
+  lines.push('');
+
+  // Глобальный админ видит всё
+  if (isGlobal) {
+    lines.push('👑 <b>Статус:</b> Глобальный администратор (из кода)');
+    lines.push('🔓 Доступны ВСЕ команды');
+    lines.push('');
+    lines.push('📜 <b>Команды наказания</b> (вторая строка — причина):');
+    lines.push('/бан @id <b>10 сек / 10 мин / 2 часа / 7 дней / 1 месяцев / 1 лет</b>');
+    lines.push('/мут @id <b>10 сек / 30 мин / 1 час / 1 день</b>');
+    lines.push('/кик @id');
+    lines.push('/варн @id');
+    lines.push('');
+    lines.push('🔓 <b>Снятие наказаний</b>:');
+    lines.push('/разбан @id');
+    lines.push('/размут @id');
+    lines.push('/снятьварн @id (1 варн)');
+    lines.push('/снятьварны @id (все варны)');
+    lines.push('');
+    lines.push('🔐 <b>Права на команды</b>:');
+    lines.push('/датьправо @id <команда>');
+    lines.push('/забратьправо @id <команда>');
+    lines.push('/моиправа');
+    lines.push('/чужоправа @id');
+    lines.push('');
+    lines.push('🛡️ <b>Иммунитет</b>:');
+    lines.push('/иммунитет @id');
+    lines.push('/снятьиммунитет @id');
+    lines.push('');
+    lines.push('👑 <b>Админ чата</b>:');
+    lines.push('/выдатьадмин @id <уровень 1-10>');
+    lines.push('/забратьадмин @id');
+  } else if (senderLevel !== undefined && senderLevel >= 1) {
+    lines.push('🎖️ <b>Статус:</b> Администратор чата, уровень ' + senderLevel);
+    lines.push('');
+
+    var shownAny = false;
+
+    // Уровень 1-2 — базовые (просмотр прав с 3)
+    if (senderLevel >= 3) {
+      lines.push('🔐 <b>Права (уровень 3+):</b>');
+      lines.push('/моиправа');
+      lines.push('/чужоправа @id');
+      shownAny = true;
+    }
+
+    // Уровень 8
+    if (senderLevel >= 8) {
+      if (shownAny) lines.push('');
+      lines.push('🔇 <b>Мут / Варн (уровень 8+):</b>');
+      lines.push('/мут @id <время>');
+      lines.push('/варн @id');
+      lines.push('/размут @id');
+      lines.push('/снятьварн @id');
+      lines.push('/снятьварны @id');
+      shownAny = true;
+    }
+
+    // Уровень 9
+    if (senderLevel >= 9) {
+      if (shownAny) lines.push('');
+      lines.push('👢 <b>Кик (уровень 9+):</b>');
+      lines.push('/кик @id');
+      shownAny = true;
+    }
+
+    // Уровень 10
+    if (senderLevel >= 10) {
+      if (shownAny) lines.push('');
+      lines.push('🔨 <b>Бан (уровень 10+):</b>');
+      lines.push('/бан @id <время>');
+      lines.push('/разбан @id');
+      shownAny = true;
+    }
+
+    if (!shownAny) {
+      lines.push('ℹ️ У вас нет доступных модераторских команд.');
+    }
+
+    lines.push('');
+    lines.push('💡 <b>Примеры использования:</b>');
+    lines.push('/бан @frontnederVTG 7 дней');
+    lines.push('Спам в чате');
+    lines.push('/мут @frontnederVTG 10 минут');
+    lines.push('Реклама');
+    lines.push('/варн @frontnederVTG');
+    lines.push('Нарушение правил');
+  } else {
+    // У пользователя нет админ-прав, но могут быть выданные разрешения
+    var perms = await getUserData(env, chatId, senderId);
+    var hasAnyPerms = perms.commands && perms.commands.length > 0;
+
+    lines.push('👤 <b>Статус:</b> Участник чата');
+    if (hasAnyPerms) {
+      lines.push('🔐 У вас выданы права на команды:');
+      for (var i = 0; i < perms.commands.length; i++) {
+        lines.push('• /' + perms.commands[i]);
+      }
+    } else {
+      lines.push('ℹ️ У вас нет админ-прав и выданных разрешений.');
+    }
+    lines.push('');
+    lines.push('💡 Вы можете использовать только те команды, на которые у вас есть право.');
+  }
+
+  lines.push('');
+  lines.push('⚠️ <b>Защита:</b> команды нельзя применять к глобальным администраторам из кода и пользователям с иммунитетом.');
+  lines.push('');
+  lines.push('📋 <b>Поддерживаемые форматы цели:</b>');
+  lines.push('• @username (например @frontnederVTG)');
+  lines.push('• Числовой ID (например 5470857541)');
+  lines.push('• Ответ на сообщение пользователя');
+  lines.push('');
+  lines.push('Команды работают с префиксом /, $ или без него.');
+
+  await sendMessage(chatId, lines.join('\n'), message.message_id);
 }
 
 // ============================================
@@ -1128,52 +1277,59 @@ async function processMessage(message, env) {
       break;
     case 'помощь':
     case 'help':
-      await sendMessage(chatId, [
-        '<b>🤖 Бот модерации (Cloudflare Workers)</b>',
-        '',
-        '📜 <b>Команды наказания</b> (вторая строка — причина):',
-        '/бан @id <b>10 сек / 10 мин / 2 часа / 7 дней / 1 месяцев / 1 лет</b> — бан (10 уровень)',
-        '/мут @id <b>10 сек / 30 мин / 1 час / 1 день</b> — мут (8 уровень)',
-        '/кик @id — кик (9 уровень)',
-        '/варн @id — предупреждение (8 уровень)',
-        '',
-        '📊 <b>Система варнов</b> (в каждом чате отдельно):',
-        '1 варн = мут 5 минут',
-        '2 варна = мут 30 минут',
-        '3 варна = мут 5 дней',
-        '',
-        '🔓 <b>Снятие наказаний</b>:',
-        '/разбан @id — снять бан (10 уровень)',
-        '/размут @id — снять мут (8 уровень)',
-        '/снятьварн @id — убрать 1 варн (8 уровень)',
-        '/снятьварны @id — убрать ВСЕ варны (8 уровень)',
-        '',
-        '🔐 <b>Права на команды</b> (только админы из кода):',
-        '/датьправо @id <команда> — выдать право на команду',
-        '/забратьправо @id <команда> — забрать право',
-        '/моиправа — посмотреть свои права (3 уровень)',
-        '/чужоправа @id — посмотреть чужие права (3 уровень)',
-        '',
-        '🛡️ <b>Иммунитет</b> (только админы из кода):',
-        '/иммунитет @id — полная защита от команд модерации',
-        '/снятьиммунитет @id — снять защиту',
-        '',
-        '👑 <b>Админ чата</b> (только админы из кода):',
-        '/выдатьадмин @id <уровень 1-10> — выдать админку в чате',
-        '/забратьадмин @id — забрать админку',
-        '',
-        '⚠️ <b>Защита:</b> команды нельзя применять к глобальным администраторам из кода и пользователям с иммунитетом.',
-        '',
-        'Примеры:',
-        '/бан @id 7 дней\nСпам в чате',
-        '/мут @id 10 минут\nРеклама',
-        '/датьправо @id ban',
-        '',
-        'Команды можно писать с префиксом /, $ или без него, а также отвечать на сообщение пользователя.',
-      ].join('\n'));
+      await handleHelp(message, senderId, chatId, env);
       break;
     default:
       break;
+  }
+}
+
+// ============================================
+// ВРЕМЯ НАКАЗАНИЙ (nakazaniaSрок)
+// ============================================
+// Ключ: "mute:{chatId}:{userId}" или "ban:{chatId}:{userId}"
+// Значение: строка с unix timestamp
+
+async function savePunishmentExpiry(env, chatId, userId, type, untilDate) {
+  const nakaz = env.nakazaniaSрок;
+  return kvPut(nakaz, type + ':' + chatId + ':' + userId, String(untilDate));
+}
+
+async function removePunishmentExpiry(env, chatId, userId, type) {
+  const nakaz = env.nakazaniaSрок;
+  return kvDelete(nakaz, type + ':' + chatId + ':' + userId);
+}
+
+// Уведомление об истёкших наказаниях для конкретного чата (при сообщении)
+async function notifyExpiredPunishmentsChat(chatId, env) {
+  const nakaz = env.nakazaniaSрок;
+  if (!nakaz) return;
+
+  var now = Math.floor(Date.now() / 1000);
+  var prefixes = ['mute:' + chatId + ':', 'ban:' + chatId + ':'];
+
+  for (var p = 0; p < prefixes.length; p++) {
+    var prefix = prefixes[p];
+    var keys = await kvListKeys(nakaz, prefix);
+    for (var i = 0; i < keys.length; i++) {
+      var key = keys[i];
+      var value = await kvGet(nakaz, key);
+      var untilDate = value ? parseInt(value, 10) : 0;
+      if (untilDate > 0 && now >= untilDate) {
+        var parts = key.split(':');
+        var type = parts[0];
+        var targetUserId = parts[parts.length - 1];
+
+        await sendMessage(
+          chatId,
+          type === 'mute'
+            ? '⏰ <b>Мут истёк</b>\nПользователь <code>' + targetUserId + '</code> снова может писать в чате.'
+            : '⏰ <b>Временный бан истёк</b>\nПользователь <code>' + targetUserId + '</code> может снова зайти в чат.'
+        );
+
+        await kvDelete(nakaz, key);
+      }
+    }
   }
 }
 
@@ -1184,14 +1340,13 @@ async function runExpiredPunishmentsCheck(env) {
   const nakaz = env.nakazaniaSрок;
   if (!nakaz) return;
 
-  const now = Math.floor(Date.now() / 1000);
-  const keys = await kvListKeys(nakaz, '');
+  var now = Math.floor(Date.now() / 1000);
+  var keys = await kvListKeys(nakaz, '');
 
   var punishData = [];
 
   for (var i = 0; i < keys.length; i++) {
     var key = keys[i];
-    // mute:{chatId}:{userId} или ban:{chatId}:{userId}
     var parts = key.split(':');
     if (parts.length < 3) continue;
     var type = parts[0];
