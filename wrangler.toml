@@ -7,7 +7,7 @@ compatibility_date = "2026-12-21"
 binding = "pravaNACommands"
 id = "8556f4737b334b2da7395865a23535b7"
 
-# KV для времени истечения наказаний (мут, бан)
+# KV для сроков наказаний (временные мут/бан) и счётчиков варнов
 [[kv_namespaces]]
 binding = "nakazaniaSrok"
 id = "f4fa7cb936164646be5877b9dbef6d90"
@@ -17,9 +17,9 @@ id = "f4fa7cb936164646be5877b9dbef6d90"
 binding = "tempAdminsKV"
 id = "b20b9495e5d148009144f25c4718b1da"
 
-# Cron Trigger — проверка истёкших наказаний каждый час
+# Cron Trigger — проверка истёкших наказаний каждую минуту
 [triggers]
-crons = ["0 * * * *"]
+crons = ["* * * * *"]
 
 [observability]
 enabled = true
