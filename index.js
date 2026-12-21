@@ -3,6 +3,7 @@
 // ============================================
 // KV-хранилища (привязки в wrangler.toml):
 //   pravaNACommands -> права на команды + иммунитет + админ-уровень чата
+//                      + кэш username -> id пользователей (для команд по @username)
 //   nakazaniaSrok   -> сроки наказаний (мут, бан) и счётчики варнов
 //   Bugs            -> баг-репорты (команда /багрепорт)
 //
@@ -101,9 +102,10 @@ async function kvGet(namespace, key) {
   return namespace.get(key);
 }
 
-async function kvPut(namespace, key, value) {
+async function kvPut(namespace, key, value, options) {
   if (!namespace) return false;
-  await namespace.put(key, value);
+  if (options) await namespace.put(key, value, options);
+  else await namespace.put(key, value);
   return true;
 }
 
@@ -243,11 +245,11 @@ async function checkTargetProtection(senderId, targetId, chatId, env, isPunishme
   if (isGlobalAdmin(senderId)) return null;
 
   if (isGlobalAdmin(targetId)) {
-    return '🛡️ <b>Нельзя применять команды к глобальному администратору из кода.</b>\nЦелевой пользователь защищён на уровне кода.';
+    return '🛡️ <b>Нельзя применять команды к глобальному администратору из кода.</b>\n' + userLink(targetId) + ' защищён на уровне кода.';
   }
 
   if (await hasImmunity(env, chatId, targetId)) {
-    return '🛡️ <b>У пользователя установлен иммунитет.</b>\nКоманда не может быть применена. Иммунитет снимает только администратор из кода.';
+    return '🛡️ <b>' + userLink(targetId) + ' имеет иммунитет.</b>\nКоманда не может быть применена. Иммунитет снимает только администратор из кода.';
   }
 
   if (isPunishment) {
@@ -256,7 +258,7 @@ async function checkTargetProtection(senderId, targetId, chatId, env, isPunishme
       const senderLevel = await getChatAdminLevel(env, chatId, senderId);
       const effectiveSenderLevel = senderLevel === undefined ? 0 : senderLevel;
       if (targetLevel >= effectiveSenderLevel) {
-        return '🛡️ <b>Нельзя наказать администратора чата с равным или более высоким уровнем.</b>';
+        return '🛡️ <b>Нельзя наказать администратора чата с равным или более высоким уровнем.</b>\n' + userLink(targetId) + ' — администратор чата.';
       }
     }
   }
@@ -270,14 +272,113 @@ async function checkTargetProtection(senderId, targetId, chatId, env, isPunishme
 // 1. Ответ на сообщение
 // 2. @username или @числовойID
 // 3. Числовой ID
+// Telegram Bot API не умеет искать пользователя по @username напрямую,
+// поэтому бот запоминает всех, кто писал в чатах (кэш в pravaNACommands),
+// ищет среди администраторов чата и пробует getChat для публичных чатов.
+
+function getUserCacheKV(env) {
+  return env ? env.pravaNACommands : null;
+}
+
+// Сохраняем соответствие username -> id (username в Telegram уникален).
+async function cacheKnownUser(env, user) {
+  if (!user || !user.id || !user.username) return;
+  const kv = getUserCacheKV(env);
+  if (!kv) return;
+  const key = 'uname:' + String(user.username).toLowerCase();
+  try {
+    const existing = await kvGet(kv, key);
+    if (existing) {
+      try {
+        const parsed = JSON.parse(existing);
+        if (parsed && parsed.id === user.id && String(parsed.username || '').toLowerCase() === String(user.username).toLowerCase()) {
+          return;
+        }
+      } catch (e) {
+        // повреждённая запись — перезапишем
+      }
+    }
+    await kvPut(kv, key, JSON.stringify({
+      id: user.id,
+      username: user.username,
+      first_name: user.first_name || null,
+    }), { expirationTtl: 30 * 24 * 60 * 60 });
+  } catch (e) {
+    // кэш не критичен — игнорируем ошибку
+  }
+}
+
+async function findCachedUserByUsername(env, username, chatId) {
+  const kv = getUserCacheKV(env);
+  if (!kv) return null;
+  const lower = String(username).toLowerCase();
+  const key = 'uname:' + lower;
+  let raw;
+  try {
+    raw = await kvGet(kv, key);
+  } catch (e) {
+    return null;
+  }
+  if (!raw) return null;
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch (e) {
+    return null;
+  }
+  if (!data || !data.id) return null;
+
+  // Проверяем, что username всё ещё принадлежит этому ID (пользователь мог сменить username).
+  if (chatId) {
+    try {
+      const res = await telegramApi('getChatMember', { chat_id: chatId, user_id: data.id });
+      if (res && res.ok && res.result && res.result.user) {
+        const actual = res.result.user;
+        if (actual.username && actual.username.toLowerCase() === lower) {
+          return { id: data.id, username: actual.username, first_name: actual.first_name || data.first_name || null };
+        }
+        // username изменился — старую привязку удаляем
+        await kvDelete(kv, key);
+        await cacheKnownUser(env, actual);
+        return null;
+      }
+    } catch (e) {
+      // не удалось проверить — используем кэш как есть
+    }
+  }
+  return { id: data.id, username: data.username || username, first_name: data.first_name || null };
+}
+
+async function findChatAdminByUsername(chatId, username) {
+  if (!chatId) return null;
+  try {
+    const res = await telegramApi('getChatAdministrators', { chat_id: chatId });
+    if (res && res.ok && Array.isArray(res.result)) {
+      const lower = String(username).toLowerCase();
+      for (const member of res.result) {
+        const user = member && member.user;
+        if (user && user.username && user.username.toLowerCase() === lower) {
+          return { id: user.id, username: user.username, first_name: user.first_name || null };
+        }
+      }
+    }
+  } catch (e) {
+    // игнорируем
+  }
+  return null;
+}
+
 // Если известен только числовой ID — запрашиваем данные пользователя в чате,
 // чтобы в логах и уведомлениях показывался @username вместо цифрового ID.
-async function enrichTargetUser(target, chatId) {
-  if (!target || !target.id || target.username || !chatId) return target;
+async function enrichTargetUser(target, chatId, env) {
+  if (!target || !target.id) return target;
+  if (env) await cacheKnownUser(env, target);
+  if (target.username || !chatId) return target;
   try {
     const res = await telegramApi('getChatMember', { chat_id: chatId, user_id: target.id });
     if (res && res.ok && res.result && res.result.user) {
       const user = res.result.user;
+      if (env) await cacheKnownUser(env, user);
       return {
         id: target.id,
         username: user.username || target.username || null,
@@ -293,19 +394,31 @@ async function enrichTargetUser(target, chatId) {
 async function resolveTarget(message, env) {
   const chatId = message.chat && message.chat.id;
 
-  if (message.reply_to_message && message.reply_to_message.from) {
-    return enrichTargetUser(message.reply_to_message.from, chatId);
-  }
+  // Ищем цель только в первой строке (причина во второй строке не учитывается).
+  const firstLine = String(message.text || '').split('\n')[0];
 
-  const text = message.text || '';
-
-  const usernameMatch = text.match(/@([\w_]+)/);
+  // 1. Сначала ищем @username или @числовойID в первой строке.
+  const usernameMatch = firstLine.match(/@([A-Za-z0-9_]+)/);
+  let unresolvedUsername = null;
   if (usernameMatch) {
     const username = usernameMatch[1];
     const numeric = username.match(/^(\d{5,})$/);
     if (numeric) {
-      return enrichTargetUser({ id: parseInt(numeric[1], 10), username: null, first_name: null }, chatId);
+      return enrichTargetUser({ id: parseInt(numeric[1], 10), username: null, first_name: null }, chatId, env);
     }
+
+    // 1.1. Пользователь уже писал в чатах бота — берём из кэша.
+    const cached = await findCachedUserByUsername(env, username, chatId);
+    if (cached) return cached;
+
+    // 1.2. Может быть администратором этого чата.
+    const admin = await findChatAdminByUsername(chatId, username);
+    if (admin) {
+      await cacheKnownUser(env, admin);
+      return admin;
+    }
+
+    // 1.3. Публичные чаты/каналы (для обычных пользователей Telegram обычно возвращает ошибку).
     try {
       const chatResult = await telegramApi('getChat', { chat_id: '@' + username });
       if (chatResult.ok && chatResult.result && chatResult.result.id) {
@@ -316,14 +429,26 @@ async function resolveTarget(message, env) {
         };
       }
     } catch (e) {
-      // игнорируем ошибку — ниже вернём username без id
+      // игнорируем ошибку — пробуем другие способы
     }
-    return { id: null, username: username, first_name: null };
+
+    unresolvedUsername = username;
   }
 
-  const idMatch = text.match(/\b(\d{5,})\b/);
+  // 2. Если @username не найден (или его нет) — пробуем числовой ID из первой строки.
+  const idMatch = firstLine.match(/\b(\d{5,})\b/);
   if (idMatch) {
-    return enrichTargetUser({ id: parseInt(idMatch[1], 10), username: null, first_name: null }, chatId);
+    return enrichTargetUser({ id: parseInt(idMatch[1], 10), username: null, first_name: null }, chatId, env);
+  }
+
+  // 3. Если ID нет — берём автора сообщения, на которое ответили.
+  if (message.reply_to_message && message.reply_to_message.from) {
+    return enrichTargetUser(message.reply_to_message.from, chatId, env);
+  }
+
+  // 4. Если был указан @username, но найти его не удалось — вернём его для понятной ошибки.
+  if (unresolvedUsername) {
+    return { id: null, username: unresolvedUsername, first_name: null };
   }
 
   return null;
@@ -645,7 +770,10 @@ async function checkAccessAndTarget(message, senderId, chatId, env, cmd, usage, 
   if (!target.id) {
     await sendMessage(
       chatId,
-      '❌ Не удалось определить числовой ID пользователя <code>' + escapeHtml(target.username || '') + '</code>.\nИспользуйте ответ на сообщение или числовой ID.',
+      '❌ <b>Не удалось найти ID пользователя @' + escapeHtml(target.username || '') + '.</b>\n' +
+      'Telegram не позволяет ботам искать пользователя по @username напрямую.\n' +
+      'Бот запоминает тех, кто пишет в чат. Попросите пользователя написать любое сообщение, ' +
+      'ответьте на его сообщение или укажите числовой ID.',
       message.message_id
     );
     return null;
@@ -793,14 +921,17 @@ async function handleListBugreports(message, senderId, chatId, env) {
     } catch (e) {
       data = { id: recent[i], text: raw };
     }
-    const author = data.username ? '@' + data.username : (data.firstName || ('ID ' + (data.userId || '?')));
+    const authorTarget = { id: data.userId || null, username: data.username || null, first_name: data.firstName || null };
+    const author = data.userId
+      ? userMention(authorTarget)
+      : escapeHtml(data.username ? '@' + data.username : (data.firstName || 'неизвестно'));
     const date = data.createdAt
       ? new Date(data.createdAt).toISOString().replace('T', ' ').slice(0, 16) + ' UTC'
       : '—';
 
     lines.push('');
     lines.push('<b>' + (i + 1) + '. #' + escapeHtml(data.id || recent[i]) + '</b>');
-    lines.push('👤 <b>Автор:</b> ' + escapeHtml(author));
+    lines.push('👤 <b>Автор:</b> ' + author);
     lines.push('🗓 <b>Дата:</b> ' + escapeHtml(date));
     if (data.chatTitle) lines.push('💬 <b>Чат:</b> ' + escapeHtml(data.chatTitle));
     lines.push('📝 ' + escapeHtml(truncateText(data.text || '', 300)));
@@ -1080,7 +1211,7 @@ async function handleRevokeAdmin(message, senderId, chatId, env) {
   await deleteChatAdmin(env, chatId, target.id);
 
   if (!hadAdmin) {
-    return sendMessage(chatId, 'ℹ️ У пользователя не было админ-прав в этом чате.', message.message_id);
+    return sendMessage(chatId, 'ℹ️ ' + userLink(target) + ' не имеет админ-прав в этом чате.', message.message_id);
   }
 
   await sendMessage(
@@ -1211,7 +1342,7 @@ async function handleViewPermissions(message, senderId, chatId, env, forceSelf) 
   else immunityText = data.immune ? 'да (в этом чате)' : 'нет';
 
   const lines = [];
-  lines.push('🔐 <b>Права пользователя</b>');
+  lines.push('🔐 <b>Права</b>');
   lines.push('👤 <b>' + userLink(viewUserId) + ':</b> ' + (viewTarget ? userMention(viewTarget) : 'Вы'));
   lines.push('🎖️ <b>Уровень админки:</b> ' + adminText);
   lines.push('🛡️ <b>Иммунитет:</b> ' + immunityText);
@@ -1301,7 +1432,6 @@ async function handleHelp(message, senderId, chatId, env) {
 
     lines.push('┌─────────────────────────────┐');
     lines.push('│     🤖 БОТ МОДЕРАЦИИ        │');
-    lines.push('│      Cloudflare Workers     │');
     lines.push('└─────────────────────────────┘');
     lines.push('');
 
@@ -1493,10 +1623,24 @@ async function runExpiredPunishmentsCheck(env) {
 // ОБРАБОТЧИК ВХОДЯЩИХ СООБЩЕНИЙ
 // ============================================
 async function processMessage(message, env) {
-  if (!message || !message.text) return;
+  if (!message) return;
 
   const chatId = message.chat && message.chat.id;
   if (!chatId) return;
+
+  // Запоминаем пользователей, чтобы работал поиск по @username.
+  if (message.from) await cacheKnownUser(env, message.from);
+  if (message.reply_to_message && message.reply_to_message.from) {
+    await cacheKnownUser(env, message.reply_to_message.from);
+  }
+  if (Array.isArray(message.new_chat_members)) {
+    for (const member of message.new_chat_members) {
+      await cacheKnownUser(env, member);
+    }
+  }
+  if (message.left_chat_member) await cacheKnownUser(env, message.left_chat_member);
+
+  if (!message.text) return;
 
   const parsed = parseCommand(message.text);
   if (!parsed) return;
