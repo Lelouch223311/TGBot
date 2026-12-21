@@ -183,7 +183,7 @@ async function canUseCommand(userId, chatId, cmd, env) {
 // ЗАЩИТА ЦЕЛИ (глобальные админы и иммунитет)
 // ============================================
 async function checkTargetProtection(senderId, targetId, chatId, env) {
-  if (targetId === null) return null; // не удалось разрешить, отдадим ошибку в хендлере
+  if (targetId === null) return null;
 
   if (isGlobalAdmin(targetId) && !isGlobalAdmin(senderId)) {
     return {
@@ -301,19 +301,20 @@ async function sendMessage(chatId, text, replyToMessageId) {
 }
 
 // ============================================
-// ДЛИТЕЛЬНОСТЬ
+// ДЛИТЕЛЬНОСТЬ (исправлен парсинг)
 // ============================================
 function parseDuration(text) {
   if (!text) return null;
   const lower = text.toLowerCase();
 
+  // Паттерны без \b в конце, чтобы надёжно ловили кириллицу
   const patterns = [
-    [/(\d+)\s*(секунд|секунды|секунду|сек|с)\b/i, 1],
-    [/(\d+)\s*(минут|минуты|минуту|мин|м)\b/i, 60],
-    [/(\d+)\s*(час|часа|часов|ч)\b/i, 3600],
-    [/(\d+)\s*(день|дня|дней|д)\b/i, 86400],
-    [/(\d+)\s*(месяц|месяца|месяцев)\b/i, 86400 * 30],
-    [/(\d+)\s*(год|года|лет|г)\b/i, 86400 * 365],
+    [/(\d+)\s*(секунд|секунды|секунду|сек|с)\s*/i, 1],
+    [/(\d+)\s*(минут|минуты|минуту|мин|м)\s*/i, 60],
+    [/(\d+)\s*(час|часа|часов|ч)\s*/i, 3600],
+    [/(\d+)\s*(день|дня|дней|д)\s*/i, 86400],
+    [/(\d+)\s*(месяц|месяца|месяцев)\s*/i, 86400 * 30],
+    [/(\d+)\s*(год|года|лет|г)\s*/i, 86400 * 365],
   ];
 
   for (var i = 0; i < patterns.length; i++) {
@@ -354,7 +355,7 @@ const CMD_ALIASES = {
   выдачаадмин: 'выдатьадмин', grantadmin: 'выдатьадмин', addadmin: 'выдатьадмин',
   забратьадмин: 'забратьадмин', revokeadmin: 'забратьадмин', removeadmin: 'забратьадмин',
   датьправо: 'датьправо', grantperm: 'датьправо', addperm: 'датьправо',
-  забратьправо: 'забратьправо', revokeperm: 'забратьprawo', removeprem: 'забратьправо',
+  забратьправо: 'забратьправо', revokeperm: 'забратьправо', removeprem: 'забратьправо',
   моиправа: 'моиправа', myperms: 'моиправа',
   чужоправа: 'чужоправа', userperms: 'чужоправа',
   иммунитет: 'иммунитет', immunity: 'иммунитет',
@@ -1119,7 +1120,6 @@ async function handleHelp(message, senderId, chatId, env) {
 
     var shownAny = false;
 
-    // Уровень 1-2 — базовые (просмотр прав с 3)
     if (senderLevel >= 3) {
       lines.push('🔐 <b>Права (уровень 3+):</b>');
       lines.push('/моиправа');
@@ -1127,7 +1127,6 @@ async function handleHelp(message, senderId, chatId, env) {
       shownAny = true;
     }
 
-    // Уровень 8
     if (senderLevel >= 8) {
       if (shownAny) lines.push('');
       lines.push('🔇 <b>Мут / Варн (уровень 8+):</b>');
@@ -1139,7 +1138,6 @@ async function handleHelp(message, senderId, chatId, env) {
       shownAny = true;
     }
 
-    // Уровень 9
     if (senderLevel >= 9) {
       if (shownAny) lines.push('');
       lines.push('👢 <b>Кик (уровень 9+):</b>');
@@ -1147,7 +1145,6 @@ async function handleHelp(message, senderId, chatId, env) {
       shownAny = true;
     }
 
-    // Уровень 10
     if (senderLevel >= 10) {
       if (shownAny) lines.push('');
       lines.push('🔨 <b>Бан (уровень 10+):</b>');
@@ -1169,7 +1166,6 @@ async function handleHelp(message, senderId, chatId, env) {
     lines.push('/варн @frontnederVTG');
     lines.push('Нарушение правил');
   } else {
-    // У пользователя нет админ-прав, но могут быть выданные разрешения
     var perms = await getUserData(env, chatId, senderId);
     var hasAnyPerms = perms.commands && perms.commands.length > 0;
 
