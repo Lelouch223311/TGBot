@@ -9,13 +9,13 @@ id = "8556f4737b334b2da7395865a23535b7"
 
 # KV для времени истечения наказаний (мут, бан)
 [[kv_namespaces]]
-binding = "nakazaniaSрок"
+binding = "nakazaniaSrok"
 id = "f4fa7cb936164646be5877b9dbef6d90"
 
+# KV для временных администраторов
 [[kv_namespaces]]
-binding = "tempAdminsKV",
+binding = "tempAdminsKV"
 id = "b20b9495e5d148009144f25c4718b1da"
-
 
 # Cron Trigger — проверка истёкших наказаний каждый час
 [triggers]
