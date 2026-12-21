@@ -3,7 +3,7 @@ main = "index.js"
 compatibility_date = "2026-12-21"
 
 # KV для прав на команды и иммунитета
-[kv_namespaces]
+[[kv_namespaces]]
 binding = "pravaNACommands"
 id = "8556f4737b334b2da7395865a23535b7"
 
