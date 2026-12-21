@@ -1,9 +1,10 @@
 // ============================================
 // Телеграм-бот для Cloudflare Workers (JavaScript)
 // ============================================
-// KV-хранилища (две отдельные привязки):
+// KV-хранилища (привязки в wrangler.toml):
 //   pravaNACommands -> права на команды + иммунитет + админ-уровень чата
 //   nakazaniaSrok   -> сроки наказаний (мут, бан) и счётчики варнов
+//   Bugs            -> баг-репорты (команда /багрепорт)
 //
 // Cron Trigger: каждую минуту проверяет истёкшие наказания,
 // снимает их и отправляет уведомление с тегом пользователя.
@@ -465,7 +466,8 @@ const CMD_ALIASES = {
   иммунитет: 'иммунитет', immunity: 'иммунитет',
   снятьиммунитет: 'снятьиммунитет', removeimmunity: 'снятьиммунитет',
   помощь: 'помощь', help: 'помощь',
-  багрепорт: 'багрепорт', bugreport: 'помощь'
+  багрепорт: 'багрепорт', bugreport: 'багрепорт', баг: 'багрепорт', reportbug: 'багрепорт',
+  багрепорты: 'багрепорты', bugreports: 'багрепорты', баги: 'багрепорты'
 };
 
 function normalizeCmd(raw) {
@@ -661,36 +663,156 @@ async function checkAccessAndTarget(message, senderId, chatId, env, cmd, usage, 
 // ============================================
 // КОМАНДЫ МОДЕРАЦИИ
 // ============================================
-// команда багрепорт
+// ============================================
+// БАГ-РЕПОРТЫ (KV-привязка Bugs)
+// ============================================
+// В wrangler.toml:
+//   [[kv_namespaces]]
+//   binding = "Bugs"
+//   id = "..."
+// В коде доступно как env.Bugs.
+// Ключ: bug:{время в мс (13 цифр)}:{userId}:{messageId}
+// Значение: JSON { id, createdAt, chatId, chatTitle, userId, username, firstName, text, reply }
+
+function getBugsKV(env) {
+  return env ? env.Bugs : null;
+}
+
+function extractCommandBody(text) {
+  const cleaned = String(text || '').trim().replace(/^[\/\$]/, '').trim();
+  const match = cleaned.match(/^[а-яёa-z_]+/i);
+  if (!match) return '';
+  return cleaned.slice(match[0].length).trim();
+}
+
+function truncateText(value, max) {
+  const s = String(value || '');
+  return s.length > max ? s.slice(0, max - 1) + '…' : s;
+}
+
 async function handleBugreport(message, senderId, chatId, env) {
-  const ctx = await checkAccessAndTarget(
-    message, senderId, chatId, env, 'багрепорт',
-    '<code>/багрепорт</code>\nНе работает это или то', true
-  );
-  if (!ctx) return;
-  const { parsed, reason, target } = ctx;
+  const kv = getBugsKV(env);
+  if (!kv) {
+    return sendMessage(
+      chatId,
+      '❌ <b>Хранилище баг-репортов не подключено.</b>\n' +
+      'Добавьте KV-привязку <code>Bugs</code> в wrangler.toml и задеплойте воркер.',
+      message.message_id
+    );
+  }
 
-  // const duration = prepareDuration(parseDuration(parsed.firstLine));
-  // const apiBody = { chat_id: chatId, user_id: target.id };
-  // if (duration && duration.untilForApi) apiBody.until_date = duration.untilForApi;
+  const text = extractCommandBody(message.text);
+  if (!text) {
+    return sendMessage(
+      chatId,
+      '❌ <b>Опишите баг после команды.</b>\n' +
+      'Пример:\n<code>/багрепорт Не работает команда мут</code>',
+      message.message_id
+    );
+  }
 
-  // const result = await telegramApi('banChatMember', apiBody);
-  // if (!result.ok) {
-  //   return sendMessage(chatId, '❌ <b>Ошибка при бане:</b> ' + escapeHtml(result.description || 'неизвестная ошибка'), message.message_id);
-  // }
+  const now = Date.now();
+  const id = now + '-' + (senderId || '0');
+  const key = 'bug:' + String(now).padStart(13, '0') + ':' + (senderId || '0') + ':' + (message.message_id || '0');
 
-  // if (duration) {
-  //   await savePunishment(env, chatId, target.id, 'ban', duration.until, target, reason, getModeratorUsername(message, senderId), senderId);
-  // } else {
-  //   await removePunishment(env, chatId, target.id, 'ban');
-  // }
+  const reply = message.reply_to_message;
+  const replyInfo = reply ? {
+    messageId: reply.message_id || null,
+    fromId: reply.from ? reply.from.id || null : null,
+    text: truncateText(reply.text || reply.caption || '', 1000) || null,
+  } : null;
+
+  const report = {
+    id: id,
+    createdAt: now,
+    chatId: chatId,
+    chatTitle: message.chat && message.chat.title ? message.chat.title : null,
+    messageId: message.message_id || null,
+    userId: senderId || null,
+    username: message.from && message.from.username ? message.from.username : null,
+    firstName: message.from && message.from.first_name ? message.from.first_name : null,
+    text: text,
+    reply: replyInfo,
+  };
+
+  try {
+    await kv.put(key, JSON.stringify(report));
+  } catch (e) {
+    console.error('Ошибка сохранения баг-репорта в KV Bugs:', e);
+    return sendMessage(
+      chatId,
+      '❌ <b>Не удалось сохранить баг-репорт в KV.</b>\nПроверьте привязку <code>Bugs</code> и попробуйте ещё раз.',
+      message.message_id
+    );
+  }
 
   await sendMessage(
     chatId,
-    '🐞 Баг-репорт успешно отправлен Лелушу ! ',
-    '📝 <b>Пояснение:</b> ' + escapeHtml(reason),
+    '🐞 <b>Баг-репорт успешно отправлен Лелушу!</b>\n' +
+    '📝 <b>Описание:</b> ' + escapeHtml(text) + '\n' +
+    '🆔 <b>Номер:</b> <code>' + escapeHtml(id) + '</code>',
     message.message_id
   );
+}
+
+// Команда: список последних баг-репортов (только код-админы).
+async function handleListBugreports(message, senderId, chatId, env) {
+  if (!isGlobalAdmin(senderId)) {
+    return sendMessage(
+      chatId,
+      '❌ Список баг-репортов доступен только администраторам из кода.\nВаш ID: <code>' + escapeHtml(senderId || 'неизвестен') + '</code>',
+      message.message_id
+    );
+  }
+
+  const kv = getBugsKV(env);
+  if (!kv) {
+    return sendMessage(
+      chatId,
+      '❌ <b>Хранилище баг-репортов не подключено.</b>\nДобавьте KV-привязку <code>Bugs</code> в wrangler.toml и задеплойте воркер.',
+      message.message_id
+    );
+  }
+
+  const keys = await kvListKeys(kv, 'bug:');
+  if (keys.length === 0) {
+    return sendMessage(chatId, '🐞 Баг-репортов пока нет.', message.message_id);
+  }
+
+  keys.sort();
+  const recent = keys.slice(-5).reverse();
+  const lines = [];
+  lines.push('🐞 <b>Последние баг-репорты</b> (всего: ' + keys.length + '):');
+
+  for (let i = 0; i < recent.length; i++) {
+    const raw = await kvGet(kv, recent[i]);
+    if (!raw) continue;
+    let data;
+    try {
+      data = JSON.parse(raw);
+    } catch (e) {
+      data = { id: recent[i], text: raw };
+    }
+    const author = data.username ? '@' + data.username : (data.firstName || ('ID ' + (data.userId || '?')));
+    const date = data.createdAt
+      ? new Date(data.createdAt).toISOString().replace('T', ' ').slice(0, 16) + ' UTC'
+      : '—';
+
+    lines.push('');
+    lines.push('<b>' + (i + 1) + '. #' + escapeHtml(data.id || recent[i]) + '</b>');
+    lines.push('👤 <b>Автор:</b> ' + escapeHtml(author));
+    lines.push('🗓 <b>Дата:</b> ' + escapeHtml(date));
+    if (data.chatTitle) lines.push('💬 <b>Чат:</b> ' + escapeHtml(data.chatTitle));
+    lines.push('📝 ' + escapeHtml(truncateText(data.text || '', 300)));
+    if (data.reply && data.reply.text) lines.push('↩️ <b>Ответ на:</b> ' + escapeHtml(truncateText(data.reply.text, 150)));
+  }
+
+  const text = lines.join('\n');
+  let result = await sendMessage(chatId, text, message.message_id);
+  if (!result || !result.ok) result = await sendMessage(chatId, text);
+  if (!result || !result.ok) {
+    console.error('Ошибка отправки списка баг-репортов:', result && result.description);
+  }
 }
 // Команда: Бан (10 уровень). Формат: бан @id <время>, вторая строка — причина.
 async function handleBan(message, senderId, chatId, env) {
@@ -1217,6 +1339,10 @@ async function handleHelp(message, senderId, chatId, env) {
       lines.push('👑 <b>Админ чата:</b>');
       lines.push('/выдатьадмин @id &lt;уровень 1–10&gt;');
       lines.push('/забратьадмин @id');
+      lines.push('');
+      lines.push('🐞 <b>Баг-репорты:</b>');
+      lines.push('/багрепорт &lt;описание&gt; — отправить баг-репорт');
+      lines.push('/багрепорты — последние 5 баг-репортов');
     } else if (senderLevel !== undefined && senderLevel >= 1) {
       lines.push('🎖️ <b>Статус:</b> Администратор чата, уровень ' + senderLevel);
       lines.push('');
@@ -1274,7 +1400,11 @@ async function handleHelp(message, senderId, chatId, env) {
     // Команды код-админов показываем в общей помощи всем, у кого нет к ним доступа по уровню.
     if (!isGlobal) {
       lines.push('');
+      lines.push('🐞 <b>Баг-репорт:</b>');
+      lines.push('/багрепорт &lt;описание&gt; — сообщить о баге');
+      lines.push('');
       lines.push('👑 <b>Только для код-администраторов:</b>');
+      lines.push('/багрепорты — последние 5 баг-репортов');
       lines.push('/датьправо @id &lt;команда...&gt;');
       lines.push('/забратьправо @id &lt;команда... | все&gt;');
       lines.push('/иммунитет @id');
@@ -1374,6 +1504,12 @@ async function processMessage(message, env) {
   const senderId = message.from && message.from.id;
 
   switch (parsed.cmd) {
+    case 'багрепорт':
+      await handleBugreport(message, senderId, chatId, env);
+      break;
+    case 'багрепорты':
+      await handleListBugreports(message, senderId, chatId, env);
+      break;
     case 'бан':
       await handleBan(message, senderId, chatId, env);
       break;

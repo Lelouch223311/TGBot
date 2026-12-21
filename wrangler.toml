@@ -12,10 +12,15 @@ id = "8556f4737b334b2da7395865a23535b7"
 binding = "nakazaniaSrok"
 id = "f4fa7cb936164646be5877b9dbef6d90"
 
+# ubral vrem admins
 # KV для временных администраторов
+# [[kv_namespaces]]
+# binding = "tempAdminsKV"
+# id = "b20b9495e5d148009144f25c4718b1da"
+
 [[kv_namespaces]]
-binding = "tempAdminsKV"
-id = "b20b9495e5d148009144f25c4718b1da"
+binding = "Bugs"
+id = "cde2497e565a4c97950c7bbfd8fe69eb"
 
 # Cron Trigger — проверка истёкших наказаний каждую минуту
 [triggers]
