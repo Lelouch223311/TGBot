@@ -294,13 +294,13 @@ async function sendMessage(chatId, text, replyToMessageId) {
 }
 
 // ============================================
-// ДЛИТЕЛЬНОСТЬ (исправлен парсинг)
+// ДЛИТЕЛЬНОСТЬ (исправлен парсинг - ищет по всему тексту)
 // ============================================
 function parseDuration(text) {
   if (!text) return null;
   const lower = text.toLowerCase();
 
-  // Паттерны без \b в конце, чтобы надёжно ловили кириллицу
+  // Паттерны без \b в конце, ищем по всему тексту
   const patterns = [
     [/(\d+)\s*(секунд|секунды|секунду|сек|с)\s*/i, 1],
     [/(\d+)\s*(минут|минуты|минуту|мин|м)\s*/i, 60],
@@ -348,7 +348,7 @@ const CMD_ALIASES = {
   выдачаадмин: 'выдатьадмин', grantadmin: 'выдатьадмин', addadmin: 'выдатьадмин',
   забратьадмин: 'забратьадмин', revokeadmin: 'забратьадмин', removeadmin: 'забратьадмин',
   датьправо: 'датьправо', grantperm: 'датьправо', addperm: 'датьправо',
-  забратьправо: 'забратьправо', revokeperm: 'забратьправо', removeprem: 'забратьправо',
+  забратьправо: 'забратьправо', revokeperm: 'забратьправо', removeprem: 'забратьprawo',
   моиправа: 'моиправа', myperms: 'моиправа',
   чужоправа: 'чужоправа', userperms: 'чужоправа',
   иммунитет: 'иммунитет', immunity: 'иммунитет',
@@ -418,7 +418,8 @@ async function handleBan(message, senderId, chatId, env) {
     return sendMessage(chatId, protection.text, message.message_id);
   }
 
-  var durationSeconds = parseDuration(parsed.firstLine);
+  // Парсим длительность по ВСЕМУ тексту сообщения
+  var durationSeconds = parseDuration(message.text);
   var untilDate = null;
   var timeText = ' навсегда';
   if (durationSeconds) {
@@ -429,11 +430,15 @@ async function handleBan(message, senderId, chatId, env) {
     await removePunishmentExpiry(env, chatId, target.id, 'ban');
   }
 
-  var result = await telegramApi('banChatMember', {
+  var apiBody = {
     chat_id: chatId,
     user_id: target.id,
-    until_date: untilDate || undefined,
-  });
+  };
+  if (untilDate) {
+    apiBody.until_date = untilDate;
+  }
+
+  var result = await telegramApi('banChatMember', apiBody);
 
   if (!result.ok) {
     return sendMessage(
@@ -532,7 +537,8 @@ async function handleMute(message, senderId, chatId, env) {
     return sendMessage(chatId, protection.text, message.message_id);
   }
 
-  var durationSeconds = parseDuration(parsed.firstLine);
+  // Парсим длительность по ВСЕМУ тексту сообщения
+  var durationSeconds = parseDuration(message.text);
   var untilDate = null;
   var timeText = ' навсегда';
   if (durationSeconds) {
@@ -543,7 +549,7 @@ async function handleMute(message, senderId, chatId, env) {
     await removePunishmentExpiry(env, chatId, target.id, 'mute');
   }
 
-  var result = await telegramApi('restrictChatMember', {
+  var apiBody = {
     chat_id: chatId,
     user_id: target.id,
     permissions: {
@@ -556,8 +562,12 @@ async function handleMute(message, senderId, chatId, env) {
       can_invite_users: false,
       can_pin_messages: false,
     },
-    until_date: untilDate || undefined,
-  });
+  };
+  if (untilDate) {
+    apiBody.until_date = untilDate;
+  }
+
+  var result = await telegramApi('restrictChatMember', apiBody);
 
   if (!result.ok) {
     return sendMessage(chatId, '❌ <b>Ошибка при муте:</b> ' + (result.description || 'неизвестная ошибка'), message.message_id);
@@ -613,7 +623,7 @@ async function handleWarn(message, senderId, chatId, env) {
 
   var untilDate = Math.floor(Date.now() / 1000) + muteMinutes * 60;
 
-  var result = await telegramApi('restrictChatMember', {
+  var apiBody = {
     chat_id: chatId,
     user_id: target.id,
     permissions: {
@@ -627,7 +637,9 @@ async function handleWarn(message, senderId, chatId, env) {
       can_pin_messages: false,
     },
     until_date: untilDate,
-  });
+  };
+
+  var result = await telegramApi('restrictChatMember', apiBody);
 
   if (!result.ok) {
     return sendMessage(chatId, '❌ <b>Ошибка при выдаче варна:</b> ' + (result.description || 'неизвестная ошибка'), message.message_id);
@@ -1067,124 +1079,133 @@ async function handleRevokeImmunity(message, senderId, chatId, env) {
 // ============================================
 
 async function handleHelp(message, senderId, chatId, env) {
-  var senderLevel = await getChatAdminLevel(env, chatId, senderId);
-  var isGlobal = isGlobalAdmin(senderId);
+  try {
+    var senderLevel = await getChatAdminLevel(env, chatId, senderId);
+    var isGlobal = isGlobalAdmin(senderId);
 
-  var lines = [];
-  lines.push('┌─────────────────────────────┐');
-  lines.push('│     🤖 БОТ МОДЕРАЦИИ        │');
-  lines.push('│   Cloudflare Workers        │');
-  lines.push('└─────────────────────────────┘');
-  lines.push('');
-
-  if (isGlobal) {
-    lines.push('👑 <b>Статус:</b> Глобальный администратор (из кода)');
-    lines.push('🔓 Доступны ВСЕ команды');
-    lines.push('');
-    lines.push('📜 <b>Команды наказания</b> (вторая строка — причина):');
-    lines.push('/бан @id <b>10 сек / 10 мин / 2 часа / 7 дней / 1 месяцев / 1 лет</b>');
-    lines.push('/мут @id <b>10 сек / 30 мин / 1 час / 1 день</b>');
-    lines.push('/кик @id');
-    lines.push('/варн @id');
-    lines.push('');
-    lines.push('🔓 <b>Снятие наказаний</b>:');
-    lines.push('/разбан @id');
-    lines.push('/размут @id');
-    lines.push('/снятьварн @id (1 варн)');
-    lines.push('/снятьварны @id (все варны)');
-    lines.push('');
-    lines.push('🔐 <b>Права на команды</b>:');
-    lines.push('/датьправо @id <команда>');
-    lines.push('/забратьправо @id <команда>');
-    lines.push('/моиправа');
-    lines.push('/чужоправа @id');
-    lines.push('');
-    lines.push('🛡️ <b>Иммунитет</b>:');
-    lines.push('/иммунитет @id');
-    lines.push('/снятьиммунитет @id');
-    lines.push('');
-    lines.push('👑 <b>Админ чата</b>:');
-    lines.push('/выдатьадмин @id <уровень 1-10>');
-    lines.push('/забратьадмин @id');
-  } else if (senderLevel !== undefined && senderLevel >= 1) {
-    lines.push('🎖️ <b>Статус:</b> Администратор чата, уровень ' + senderLevel);
+    var lines = [];
+    lines.push('┌─────────────────────────────┐');
+    lines.push('│     🤖 БОТ МОДЕРАЦИИ        │');
+    lines.push('│   Cloudflare Workers        │');
+    lines.push('└─────────────────────────────┘');
     lines.push('');
 
-    var shownAny = false;
-
-    if (senderLevel >= 3) {
-      lines.push('🔐 <b>Права (уровень 3+):</b>');
+    if (isGlobal) {
+      lines.push('👑 <b>Статус:</b> Глобальный администратор (из кода)');
+      lines.push('🔓 Доступны ВСЕ команды');
+      lines.push('');
+      lines.push('📜 <b>Команды наказания</b> (вторая строка — причина):');
+      lines.push('/бан @id <b>10 сек / 10 мин / 2 часа / 7 дней / 1 месяцев / 1 лет</b>');
+      lines.push('/мут @id <b>10 сек / 30 мин / 1 час / 1 день</b>');
+      lines.push('/кик @id');
+      lines.push('/варн @id');
+      lines.push('');
+      lines.push('🔓 <b>Снятие наказаний</b>:');
+      lines.push('/разбан @id');
+      lines.push('/размут @id');
+      lines.push('/снятьварн @id (1 варн)');
+      lines.push('/снятьварны @id (все варны)');
+      lines.push('');
+      lines.push('🔐 <b>Права на команды</b>:');
+      lines.push('/датьправо @id <команда>');
+      lines.push('/забратьправо @id <команда>');
       lines.push('/моиправа');
       lines.push('/чужоправа @id');
-      shownAny = true;
-    }
+      lines.push('');
+      lines.push('🛡️ <b>Иммунитет</b>:');
+      lines.push('/иммунитет @id');
+      lines.push('/снятьиммунитет @id');
+      lines.push('');
+      lines.push('👑 <b>Админ чата</b>:');
+      lines.push('/выдатьадмин @id <уровень 1-10>');
+      lines.push('/забратьадмин @id');
+    } else if (senderLevel !== undefined && senderLevel >= 1) {
+      lines.push('🎖️ <b>Статус:</b> Администратор чата, уровень ' + senderLevel);
+      lines.push('');
 
-    if (senderLevel >= 8) {
-      if (shownAny) lines.push('');
-      lines.push('🔇 <b>Мут / Варн (уровень 8+):</b>');
-      lines.push('/мут @id <время>');
-      lines.push('/варн @id');
-      lines.push('/размут @id');
-      lines.push('/снятьварн @id');
-      lines.push('/снятьварны @id');
-      shownAny = true;
-    }
+      var shownAny = false;
 
-    if (senderLevel >= 9) {
-      if (shownAny) lines.push('');
-      lines.push('👢 <b>Кик (уровень 9+):</b>');
-      lines.push('/кик @id');
-      shownAny = true;
-    }
-
-    if (senderLevel >= 10) {
-      if (shownAny) lines.push('');
-      lines.push('🔨 <b>Бан (уровень 10+):</b>');
-      lines.push('/бан @id <время>');
-      lines.push('/разбан @id');
-      shownAny = true;
-    }
-
-    if (!shownAny) {
-      lines.push('ℹ️ У вас нет доступных модераторских команд.');
-    }
-
-    lines.push('');
-    lines.push('💡 <b>Примеры использования:</b>');
-    lines.push('/бан @frontnederVTG 7 дней');
-    lines.push('Спам в чате');
-    lines.push('/мут @frontnederVTG 10 минут');
-    lines.push('Реклама');
-    lines.push('/варн @frontnederVTG');
-    lines.push('Нарушение правил');
-  } else {
-    var perms = await getUserData(env, chatId, senderId);
-    var hasAnyPerms = perms.commands && perms.commands.length > 0;
-
-    lines.push('👤 <b>Статус:</b> Участник чата');
-    if (hasAnyPerms) {
-      lines.push('🔐 У вас выданы права на команды:');
-      for (var i = 0; i < perms.commands.length; i++) {
-        lines.push('• /' + perms.commands[i]);
+      if (senderLevel >= 3) {
+        lines.push('🔐 <b>Права (уровень 3+):</b>');
+        lines.push('/моиправа');
+        lines.push('/чужоправа @id');
+        shownAny = true;
       }
+
+      if (senderLevel >= 8) {
+        if (shownAny) lines.push('');
+        lines.push('🔇 <b>Мут / Варн (уровень 8+):</b>');
+        lines.push('/мут @id <время>');
+        lines.push('/варн @id');
+        lines.push('/размут @id');
+        lines.push('/снятьварн @id');
+        lines.push('/снятьварны @id');
+        shownAny = true;
+      }
+
+      if (senderLevel >= 9) {
+        if (shownAny) lines.push('');
+        lines.push('👢 <b>Кик (уровень 9+):</b>');
+        lines.push('/кик @id');
+        shownAny = true;
+      }
+
+      if (senderLevel >= 10) {
+        if (shownAny) lines.push('');
+        lines.push('🔨 <b>Бан (уровень 10+):</b>');
+        lines.push('/бан @id <время>');
+        lines.push('/разбан @id');
+        shownAny = true;
+      }
+
+      if (!shownAny) {
+        lines.push('ℹ️ У вас нет доступных модераторских команд.');
+      }
+
+      lines.push('');
+      lines.push('💡 <b>Примеры использования:</b>');
+      lines.push('/бан @frontnederVTG 7 дней');
+      lines.push('Спам в чате');
+      lines.push('/мут @frontnederVTG 10 минут');
+      lines.push('Реклама');
+      lines.push('/варн @frontnederVTG');
+      lines.push('Нарушение правил');
     } else {
-      lines.push('ℹ️ У вас нет админ-прав и выданных разрешений.');
+      var perms = await getUserData(env, chatId, senderId);
+      var hasAnyPerms = perms.commands && perms.commands.length > 0;
+
+      lines.push('👤 <b>Статус:</b> Участник чата');
+      if (hasAnyPerms) {
+        lines.push('🔐 У вас выданы права на команды:');
+        for (var i = 0; i < perms.commands.length; i++) {
+          lines.push('• /' + perms.commands[i]);
+        }
+      } else {
+        lines.push('ℹ️ У вас нет админ-прав и выданных разрешений.');
+      }
+      lines.push('');
+      lines.push('💡 Вы можете использовать только те команды, на которые у вас есть право.');
     }
+
     lines.push('');
-    lines.push('💡 Вы можете использовать только те команды, на которые у вас есть право.');
+    lines.push('⚠️ <b>Защита:</b> команды нельзя применять к глобальным администраторам из кода и пользователям с иммунитетом.');
+    lines.push('');
+    lines.push('📋 <b>Поддерживаемые форматы цели:</b>');
+    lines.push('• @username (например @frontnederVTG)');
+    lines.push('• Числовой ID (например 5470857541)');
+    lines.push('• Ответ на сообщение пользователя');
+    lines.push('');
+    lines.push('Команды работают с префиксом /, $ или без него.');
+
+    await sendMessage(chatId, lines.join('\n'), message.message_id);
+  } catch (e) {
+    console.error('Ошибка в handleHelp:', e);
+    try {
+      await sendMessage(chatId, '❌ Ошибка при формировании меню помощи. Попробуйте ещё раз.');
+    } catch (e2) {
+      // молча игнорируем
+    }
   }
-
-  lines.push('');
-  lines.push('⚠️ <b>Защита:</b> команды нельзя применять к глобальным администраторам из кода и пользователям с иммунитетом.');
-  lines.push('');
-  lines.push('📋 <b>Поддерживаемые форматы цели:</b>');
-  lines.push('• @username (например @frontnederVTG)');
-  lines.push('• Числовой ID (например 5470857541)');
-  lines.push('• Ответ на сообщение пользователя');
-  lines.push('');
-  lines.push('Команды работают с префиксом /, $ или без него.');
-
-  await sendMessage(chatId, lines.join('\n'), message.message_id);
 }
 
 // ============================================
@@ -1208,7 +1229,6 @@ async function removePunishmentExpiry(env, chatId, userId, type) {
 // Снятие ограничений через Telegram API при истечении наказания
 async function expirePunishment(env, chatId, userId, type) {
   if (type === 'mute') {
-    // Размут — возвращаем все права
     await telegramApi('restrictChatMember', {
       chat_id: chatId,
       user_id: userId,
@@ -1224,7 +1244,6 @@ async function expirePunishment(env, chatId, userId, type) {
       },
     });
   } else if (type === 'ban') {
-    // Разбан
     await telegramApi('unbanChatMember', { chat_id: chatId, user_id: userId });
   }
 }
