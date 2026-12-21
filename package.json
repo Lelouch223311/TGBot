@@ -1,9 +1,0 @@
-{
-  "name": "tg-moderation-bot",
-  "version": "1.0.0",
-  "private": true,
-  "description": "Telegram moderation bot for Cloudflare Workers",
-  "devDependencies": {
-    "wrangler": "^4.0.0"
-  }
-}
