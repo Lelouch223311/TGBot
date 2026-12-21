@@ -465,6 +465,7 @@ const CMD_ALIASES = {
   иммунитет: 'иммунитет', immunity: 'иммунитет',
   снятьиммунитет: 'снятьиммунитет', removeimmunity: 'снятьиммунитет',
   помощь: 'помощь', help: 'помощь',
+  багрепорт: 'багрепорт', bugreport: 'помощь'
 };
 
 function normalizeCmd(raw) {
@@ -660,7 +661,37 @@ async function checkAccessAndTarget(message, senderId, chatId, env, cmd, usage, 
 // ============================================
 // КОМАНДЫ МОДЕРАЦИИ
 // ============================================
+// команда багрепорт
+async function handleBugreport(message, senderId, chatId, env) {
+  const ctx = await checkAccessAndTarget(
+    message, senderId, chatId, env, 'багрепорт',
+    '<code>/багрепорт</code>\nНе работает это или то', true
+  );
+  if (!ctx) return;
+  const { parsed, reason, target } = ctx;
 
+  // const duration = prepareDuration(parseDuration(parsed.firstLine));
+  // const apiBody = { chat_id: chatId, user_id: target.id };
+  // if (duration && duration.untilForApi) apiBody.until_date = duration.untilForApi;
+
+  // const result = await telegramApi('banChatMember', apiBody);
+  // if (!result.ok) {
+  //   return sendMessage(chatId, '❌ <b>Ошибка при бане:</b> ' + escapeHtml(result.description || 'неизвестная ошибка'), message.message_id);
+  // }
+
+  // if (duration) {
+  //   await savePunishment(env, chatId, target.id, 'ban', duration.until, target, reason, getModeratorUsername(message, senderId), senderId);
+  // } else {
+  //   await removePunishment(env, chatId, target.id, 'ban');
+  // }
+
+  await sendMessage(
+    chatId,
+    '🐞 Баг-репорт успешно отправлен Лелушу ! ',
+    '📝 <b>Пояснение:</b> ' + escapeHtml(reason),
+    message.message_id
+  );
+}
 // Команда: Бан (10 уровень). Формат: бан @id <время>, вторая строка — причина.
 async function handleBan(message, senderId, chatId, env) {
   const ctx = await checkAccessAndTarget(
