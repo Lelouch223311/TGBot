@@ -3,7 +3,7 @@
 // ============================================
 // KV-хранилища (две отдельные привязки):
 //   pravaNACommands   -> права на команды + иммунитет + админ-уровень чата
-//   nakazaniaSрок     -> время истечения мута/бана
+//   nakazaniaSrок     -> время истечения мута/бана
 //
 // Cron Trigger: каждые 60 минут проверяет истёкшие наказания.
 // ============================================
@@ -1188,19 +1188,19 @@ async function handleHelp(message, senderId, chatId, env) {
 }
 
 // ============================================
-// ВРЕМЯ НАКАЗАНИЙ (nakazaniaSрок)
+// ВРЕМЯ НАКАЗАНИЙ (nakazaniaSrок)
 // ============================================
 // Ключ: "mute:{chatId}:{userId}" или "ban:{chatId}:{userId}"
 // Значение: строка с unix timestamp
 
 async function savePunishmentExpiry(env, chatId, userId, type, untilDate) {
-  const nakaz = env.nakazaniaSрок;
+  const nakaz = env.nakazaniaSrок;
   if (!nakaz) return false;
   return kvPut(nakaz, type + ':' + chatId + ':' + userId, String(untilDate));
 }
 
 async function removePunishmentExpiry(env, chatId, userId, type) {
-  const nakaz = env.nakazaniaSрок;
+  const nakaz = env.nakazaniaSrок;
   if (!nakaz) return false;
   return kvDelete(nakaz, type + ':' + chatId + ':' + userId);
 }
@@ -1231,7 +1231,7 @@ async function expirePunishment(env, chatId, userId, type) {
 
 // Уведомление об истёкших наказаниях для конкретного чата (при сообщении)
 async function notifyExpiredPunishmentsChat(chatId, env) {
-  const nakaz = env.nakazaniaSрок;
+  const nakaz = env.nakazaniaSrок;
   if (!nakaz) return;
 
   var now = Math.floor(Date.now() / 1000);
@@ -1271,7 +1271,7 @@ async function notifyExpiredPunishmentsChat(chatId, env) {
 // CRON TRIGGER (проверка истёкших наказаний)
 // ============================================
 async function runExpiredPunishmentsCheck(env) {
-  const nakaz = env.nakazaniaSрок;
+  const nakaz = env.nakazaniaSrок;
   if (!nakaz) return;
 
   var now = Math.floor(Date.now() / 1000);
