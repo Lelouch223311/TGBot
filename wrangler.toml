@@ -13,7 +13,7 @@ binding = "nakazaniaSрок"
 id = "f4fa7cb936164646be5877b9dbef6d90"
 
 [[kv_namespaces]]
-binding = "KV_BINDING",
+binding = "tempAdminsKV",
 id = "b20b9495e5d148009144f25c4718b1da"
 
 
