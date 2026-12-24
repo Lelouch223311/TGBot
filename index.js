@@ -18,15 +18,20 @@ const BOT_TOKEN = 'ВАШ_ТОКЕН_БОТА';
 const WEBHOOK_PATH = '/telegram-webhook';
 
 // ============================================
-// ЖЁСТКО ЗАДАННЫЕ АДМИНЫ (из кода)
+// БОГИ (дада я)
 // ============================================
 const ADMIN_LEVELS = {
-  '5470857541': 10, //! Ваш ТГ-ID
+  '5470857541': 10, //! Мой акк
 };
 
 // ============================================
-// КОНСТАНТЫ ВРЕМЕНИ И ПРАВ
+// КОНСТАНТЫ ВРЕМЕНИ И ПРАВ И ПРОЧА ХУЙНЯ
 // ============================================
+
+
+
+
+
 // Telegram считает ограничение бессрочным, если оно меньше 30 секунд
 // или больше 366 дней. Для сроков больше 366 дней ставим бессрочное
 // наказание и снимаем его сами через cron по сроку из KV.
@@ -667,9 +672,10 @@ async function sendMessage(chatId, text, replyToMessageId) {
 // СРОКИ НАКАЗАНИЙ И ВАРНЫ (nakazaniaSrok)
 // ============================================
 // Ключи:
-//   mute:{chatId}:{userId} -> JSON { until, name, username, reason, by, byId }
-//   ban:{chatId}:{userId}  -> JSON { until, name, username, reason, by, byId }
-//   (by — @username модератора, byId — его цифровой ID)
+//   mute:{chatId}:{userId} -> JSON { issuedAt, until, name, username, reason, by, byId }
+//   ban:{chatId}:{userId}  -> JSON { issuedAt, until, name, username, reason, by, byId }
+//   (issuedAt — дата выдачи наказания в формате ДД/ММ/ГГГГ,
+//    by — @username модератора, byId — его цифровой ID)
 //   warn:{chatId}:{userId} -> строка с количеством варнов
 function getPunishmentKV(env) {
   return env ? env.nakazaniaSrok : null;
@@ -686,7 +692,9 @@ async function savePunishment(env, chatId, userId, type, until, target, reason, 
   const kv = getPunishmentKV(env);
   if (!kv) return false;
   const payload = {
+    issuedAt: formatDateDDMMYYYY(Date.now()),
     until: until,
+    untilDate: formatDateDDMMYYYY(until * 1000),
     name: target && target.first_name ? target.first_name : null,
     username: target && target.username ? target.username : null,
     reason: reason || null,
@@ -707,6 +715,8 @@ function parsePunishmentValue(raw) {
     if (parsed && typeof parsed === 'object' && parsed.until) {
       return {
         until: parseInt(parsed.until, 10),
+        issuedAt: parsed.issuedAt || null,
+        untilDate: parsed.untilDate || null,
         name: parsed.name || null,
         username: parsed.username || null,
         reason: parsed.reason || null,
@@ -818,6 +828,21 @@ function truncateText(value, max) {
   return s.length > max ? s.slice(0, max - 1) + '…' : s;
 }
 
+// Форматирует дату в ДД/ММ/ГГГГ (московское время, UTC+3).
+function formatDateDDMMYYYY(value) {
+  if (value === null || value === undefined || value === '') return '—';
+  if (typeof value === 'string') {
+    const ready = value.match(/^(\d{2}\/\d{2}\/\d{4})/);
+    if (ready) return ready[1];
+  }
+  const ms = typeof value === 'number' ? value : Date.parse(value);
+  if (!Number.isFinite(ms)) return String(value);
+  const date = new Date(ms + 3 * 60 * 60 * 1000);
+  const dd = String(date.getUTCDate()).padStart(2, '0');
+  const mm = String(date.getUTCMonth() + 1).padStart(2, '0');
+  return dd + '/' + mm + '/' + date.getUTCFullYear();
+}
+
 async function handleBugreport(message, senderId, chatId, env) {
   const kv = getBugsKV(env);
   if (!kv) {
@@ -852,7 +877,7 @@ async function handleBugreport(message, senderId, chatId, env) {
 
   const report = {
     id: id,
-    createdAt: now,
+    createdAt: formatDateDDMMYYYY(now),
     chatId: chatId,
     chatTitle: message.chat && message.chat.title ? message.chat.title : null,
     messageId: message.message_id || null,
@@ -926,8 +951,8 @@ async function handleListBugreports(message, senderId, chatId, env) {
       ? userMention(authorTarget)
       : escapeHtml(data.username ? '@' + data.username : (data.firstName || 'неизвестно'));
     const date = data.createdAt
-      ? new Date(data.createdAt).toISOString().replace('T', ' ').slice(0, 16) + ' UTC'
-      : '—';
+      ? formatDateDDMMYYYY(data.createdAt)
+      : (data.createdAtMs ? formatDateDDMMYYYY(data.createdAtMs) : '—');
 
     lines.push('');
     lines.push('<b>' + (i + 1) + '. #' + escapeHtml(data.id || recent[i]) + '</b>');
@@ -1620,6 +1645,26 @@ async function runExpiredPunishmentsCheck(env) {
 }
 
 // ============================================
+// СОБЫТИЯ УЧАСТНИКОВ ЧАТА (кэш username -> id)
+// ============================================
+// Telegram присылает эти события, только если бот — администратор чата,
+// а в setWebhook указан allowed_updates с "chat_member" / "chat_join_request".
+
+async function processChatMemberUpdate(chatMember, env) {
+  if (!chatMember) return;
+  if (chatMember.from) await cacheKnownUser(env, chatMember.from);
+  const newUser = chatMember.new_chat_member && chatMember.new_chat_member.user;
+  if (newUser) await cacheKnownUser(env, newUser);
+  const oldUser = chatMember.old_chat_member && chatMember.old_chat_member.user;
+  if (oldUser) await cacheKnownUser(env, oldUser);
+}
+
+async function processChatJoinRequest(joinRequest, env) {
+  if (!joinRequest) return;
+  if (joinRequest.from) await cacheKnownUser(env, joinRequest.from);
+}
+
+// ============================================
 // ОБРАБОТЧИК ВХОДЯЩИХ СООБЩЕНИЙ
 // ============================================
 async function processMessage(message, env) {
@@ -1731,6 +1776,13 @@ export default {
         const update = await request.json();
         if (update.message) {
           await processMessage(update.message, env);
+        } else if (update.chat_member) {
+          await processChatMemberUpdate(update.chat_member, env);
+        } else if (update.chat_join_request) {
+          await processChatJoinRequest(update.chat_join_request, env);
+        } else if (update.edited_message && update.edited_message.from) {
+          // Редактирование сообщения не запускает команды — только запоминаем автора.
+          await cacheKnownUser(env, update.edited_message.from);
         }
         return new Response('OK', { status: 200 });
       } catch (err) {
